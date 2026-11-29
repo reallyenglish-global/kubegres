@@ -3,6 +3,7 @@ package resources_count_spec
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	batch "k8s.io/api/batch/v1"
@@ -210,6 +211,87 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 				t.Fatal("second reconcile updated a converged CronJob")
 			}
 		})
+	}
+}
+
+func TestBackupSourceOverrideTransitions(t *testing.T) {
+	const host = ctx.EnvVarNameBackupSourceHost
+	literal := func(value string) core.EnvVar { return core.EnvVar{Name: host, Value: value} }
+	secret := func(key string) core.EnvVar {
+		return core.EnvVar{Name: host, ValueFrom: &core.EnvVarSource{SecretKeyRef: &core.SecretKeySelector{LocalObjectReference: core.LocalObjectReference{Name: "backup"}, Key: key}}}
+	}
+	kubegres, cronJob := newEphemeralBackUpFixture()
+	replicas := int32(1) // The deployed template still points at the replica.
+	kubegres.Spec.Replicas = &replicas
+	enforcer, _ := newBackUpEnforcerForTest(t, kubegres, cronJob, nil, errors.New("unexpected deletion"))
+	c := enforcer.kubegresContext.Client
+	job := &batch.Job{ObjectMeta: metav1.ObjectMeta{Name: "running-backup", Namespace: cronJob.Namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cronJob, batch.SchemeGroupVersion.WithKind("CronJob"))}}, Spec: *cronJob.Spec.JobTemplate.Spec.DeepCopy(), Status: batch.JobStatus{Active: 1}}
+	if err := c.Create(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	read := func() *batch.CronJob {
+		t.Helper()
+		current := &batch.CronJob{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(cronJob), current); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	for _, tc := range []struct {
+		name      string
+		overrides []core.EnvVar
+		want      core.EnvVar
+	}{
+		{"add literal", []core.EnvVar{literal("custom")}, literal("custom")},
+		{"change literal, last declaration wins", []core.EnvVar{literal("ignored"), literal("new")}, literal("new")},
+		{"literal to reference", []core.EnvVar{secret("host")}, secret("host")},
+		{"change reference key", []core.EnvVar{secret("next")}, secret("next")},
+		{"remove override", nil, literal("pg")},
+	} {
+		kubegres.Spec.Env = tc.overrides
+		for pass := 1; pass <= 2; pass++ {
+			before := read()
+			enforcer.resourcesStates.BackUp.DeployedCronJob = before
+			if err := enforcer.EnforceSpec(); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			after := read()
+			env := after.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
+			if len(env) != 1 || !reflect.DeepEqual(env[0], tc.want) {
+				t.Fatalf("%s: got env %+v, want %+v", tc.name, env, tc.want)
+			}
+			if pass == 2 && after.ResourceVersion != before.ResourceVersion {
+				t.Fatalf("%s: wrote converged CronJob", tc.name)
+			}
+		}
+	}
+	currentJob := &batch.Job{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(job), currentJob); err != nil {
+		t.Fatal(err)
+	}
+	if currentJob.ResourceVersion != job.ResourceVersion || !reflect.DeepEqual(currentJob.Spec, job.Spec) {
+		t.Fatal("running backup Job changed")
+	}
+}
+
+func TestBackupSourceDefaultedFieldRefIsConverged(t *testing.T) {
+	kubegres, cronJob := newEphemeralBackUpFixture()
+	host := core.EnvVar{Name: ctx.EnvVarNameBackupSourceHost, ValueFrom: &core.EnvVarSource{FieldRef: &core.ObjectFieldSelector{FieldPath: "metadata.name"}}}
+	kubegres.Spec.Env = []core.EnvVar{host}
+	deployed := host.DeepCopy()
+	deployed.ValueFrom.FieldRef.APIVersion = "v1" // Defaulted by the Kubernetes API on the CronJob.
+	cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = []core.EnvVar{*deployed}
+	enforcer, _ := newBackUpEnforcerForTest(t, kubegres, cronJob, nil, errors.New("unexpected deletion"))
+	before := cronJob.ResourceVersion
+	if err := enforcer.EnforceSpec(); err != nil {
+		t.Fatal(err)
+	}
+	current := &batch.CronJob{}
+	if err := enforcer.kubegresContext.Client.Get(context.Background(), client.ObjectKeyFromObject(cronJob), current); err != nil {
+		t.Fatal(err)
+	}
+	if current.ResourceVersion != before {
+		t.Fatal("wrote CronJob for an equivalent fieldRef")
 	}
 }
 

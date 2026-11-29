@@ -25,6 +25,7 @@ import (
 
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -91,11 +92,18 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 // Change the template for future Jobs without replacing the CronJob or its Jobs.
 func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
 	const name = ctx.EnvVarNameBackupSourceHost
-	// Custom env is appended at creation; don't change an explicit operator override.
+	want := core.EnvVar{Name: name, Value: r.kubegresContext.GetBackupSourceHostName()}
+	// Creation appends spec.env after the generated host; the last declaration wins.
 	for _, env := range r.kubegresContext.Kubegres.Spec.Env {
 		if env.Name == name {
-			return nil
+			want = env
 		}
+	}
+
+	// The API server defaults fieldRef.apiVersion on CronJobs, not on the CR.
+	if want.ValueFrom != nil && want.ValueFrom.FieldRef != nil && want.ValueFrom.FieldRef.APIVersion == "" {
+		want = *want.DeepCopy()
+		want.ValueFrom.FieldRef.APIVersion = "v1"
 	}
 
 	current := r.resourcesStates.BackUp.DeployedCronJob
@@ -103,11 +111,10 @@ func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
 		return nil
 	}
 	env := current.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
-	want := core.EnvVar{Name: name, Value: r.kubegresContext.GetBackupSourceHostName()}
 	index := -1
 	for i := len(env) - 1; i >= 0; i-- {
 		if env[i].Name == name {
-			if env[i] == want {
+			if equality.Semantic.DeepEqual(env[i], want) {
 				return nil
 			}
 			index = i
