@@ -96,7 +96,7 @@ func newBackUpEnforcerForTest(t *testing.T, kubegres *postgresV1.Kubegres, cronJ
 				ConfigLocations: states2.ConfigLocations{BackUpScript: ctx.BaseConfigMapVolumeName},
 			},
 		},
-		template.ResourcesCreatorFromTemplate{},
+		template.CreateResourcesCreatorFromTemplate(ctx.KubegresContext{Kubegres: kubegres}, template.CustomConfigSpecHelper{}, template.ResourceTemplateLoader{}),
 	)
 	return enforcer, &deleted
 }
@@ -174,7 +174,8 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 				cronJob.OwnerReferences = nil
 			}
 			container := &cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
-			container.Env = []core.EnvVar{{Name: "UNRELATED", Value: "keep"}}
+			// This preceding generated entry anchors even a missing host.
+			container.Env = []core.EnvVar{{Name: "BACKUP_DESTINATION_FOLDER", Value: "keep"}}
 			if tc.customHost {
 				container.Env = append(container.Env, core.EnvVar{Name: hostEnv, Value: "pg"})
 			}
@@ -204,7 +205,7 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 			if tc.customHost {
 				wantLength++
 			}
-			if len(env) != wantLength || env[len(env)-1].Name != hostEnv || env[len(env)-1].Value != tc.wantHost || env[0] != (core.EnvVar{Name: "UNRELATED", Value: "keep"}) || *deleted || updated.UID != before.UID {
+			if len(env) != wantLength || env[len(env)-1].Name != hostEnv || env[len(env)-1].Value != tc.wantHost || env[0] != (core.EnvVar{Name: "BACKUP_DESTINATION_FOLDER", Value: "keep"}) || *deleted || updated.UID != before.UID {
 				t.Fatalf("CronJob must keep its identity and unrelated env and set backup host to %q; got env %+v", tc.wantHost, env)
 			}
 			if (updated.ResourceVersion != before.ResourceVersion) != (tc.oldHost != tc.wantHost) {
@@ -216,6 +217,68 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 			}
 			if read().ResourceVersion != updated.ResourceVersion {
 				t.Fatal("second reconcile updated a converged CronJob")
+			}
+		})
+	}
+}
+
+func TestBackupSourceOwnsOnlyHostEntries(t *testing.T) {
+	host := func(value string) core.EnvVar { return core.EnvVar{Name: ctx.EnvVarNameBackupSourceHost, Value: value} }
+	tz := core.EnvVar{Name: "TZ", Value: "UTC"}
+	tokyo := core.EnvVar{Name: "TZ", Value: "Asia/Tokyo"}
+	dup := core.EnvVar{Name: "TZ", Value: "Europe/London"}
+	ext := core.EnvVar{Name: "EXT", Value: "untouched"}
+	endpoint := core.EnvVar{Name: "DB_ENDPOINT", Value: "pg-alternate"}
+	expr := host("$(DB_ENDPOINT)")
+	consumer := core.EnvVar{Name: "DSN", Value: "postgres://$(BACKUP_SOURCE_DB_HOST_NAME)"}
+	for _, tc := range []struct {
+		name             string
+		replicas         int32
+		spec, live, want []core.EnvVar
+		conflict         bool
+	}{
+		{"stable", 2, []core.EnvVar{tz}, []core.EnvVar{host("pg-replica"), tokyo, ext, dup}, []core.EnvVar{host("pg-replica"), tokyo, ext, dup}, false},
+		{"scale down", 1, []core.EnvVar{tz}, []core.EnvVar{host("pg-replica"), tokyo, ext, dup}, []core.EnvVar{host("pg"), tokyo, ext, dup}, false},
+		{"scale up", 2, []core.EnvVar{tz}, []core.EnvVar{host("pg"), tokyo, ext, dup}, []core.EnvVar{host("pg-replica"), tokyo, ext, dup}, false},
+		{"missing unrelated does not get created", 1, []core.EnvVar{tz}, []core.EnvVar{host("pg-replica")}, []core.EnvVar{host("pg")}, false},
+		{"insert before subsequent consumer", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg"), endpoint, consumer}, []core.EnvVar{host("pg"), endpoint, expr, consumer}, false},
+		{"reuse existing valid gap", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg"), endpoint, ext, host("old"), consumer}, []core.EnvVar{host("pg"), endpoint, ext, expr, consumer}, false},
+		{"missing fallback without anchors", 1, nil, []core.EnvVar{ext}, nil, true},
+		{"ambiguous new gap", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg-replica"), endpoint, ext, consumer}, nil, true},
+		{"missing nonadjacent expression anchor", 1, []core.EnvVar{endpoint, tz, expr, consumer}, []core.EnvVar{host("pg"), tokyo, host("old"), consumer}, nil, true},
+		{"existing gap amid extra same-name entries", 1, []core.EnvVar{tz}, []core.EnvVar{dup, host("pg"), tokyo}, []core.EnvVar{dup, host("pg"), tokyo}, false},
+		{"missing expression anchor", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg-replica"), consumer}, nil, true},
+		{"contradictory anchors", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg-replica"), consumer, endpoint}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pg, cj := newEphemeralBackUpFixture()
+			pg.Spec.Env = tc.spec
+			pg.Spec.Replicas = &tc.replicas
+			cj.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = tc.live
+			e, _ := newBackUpEnforcerForTest(t, pg, cj, nil, errors.New("unexpected deletion"))
+			for pass := 1; pass <= 2; pass++ {
+				before := e.resourcesStates.BackUp.DeployedCronJob
+				err := e.EnforceSpec()
+				if (err != nil) != tc.conflict {
+					t.Fatalf("unexpected reconcile result: %v", err)
+				}
+				after := &batch.CronJob{}
+				if err := e.kubegresContext.Client.Get(context.Background(), client.ObjectKeyFromObject(cj), after); err != nil {
+					t.Fatal(err)
+				}
+				want := tc.want
+				if tc.conflict {
+					want = tc.live
+				}
+				got := after.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("env = %v, want %v", got, want)
+				}
+				wantWrite := pass == 1 && !reflect.DeepEqual(tc.live, want)
+				if (before.ResourceVersion != after.ResourceVersion) != wantWrite {
+					t.Fatal("unexpected write")
+				}
+				e.resourcesStates.BackUp.DeployedCronJob = after
 			}
 		})
 	}
@@ -370,6 +433,8 @@ func TestBackupSourceRetriesWithoutOverwritingConcurrentCronJobChanges(t *testin
 	kubegres, cronJob := newEphemeralBackUpFixture()
 	replicas := int32(1)
 	kubegres.Spec.Replicas = &replicas
+	kubegres.Spec.Env = []core.EnvVar{{Name: "TZ", Value: "UTC"}}
+	cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = append(cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env, kubegres.Spec.Env...)
 	enforcer, _ := newBackUpEnforcerForTest(t, kubegres, cronJob, nil, errors.New("unexpected CronJob deletion"))
 	kubeClient := enforcer.kubegresContext.Client
 	key := client.ObjectKeyFromObject(cronJob)
@@ -379,6 +444,7 @@ func TestBackupSourceRetriesWithoutOverwritingConcurrentCronJobChanges(t *testin
 	}
 	enforcer.resourcesStates.BackUp.DeployedCronJob = current.DeepCopy()
 	container := &current.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
+	container.Env[1].Value = "Asia/Tokyo"
 	container.Env = append(container.Env, core.EnvVar{Name: "CONCURRENT", Value: "keep"})
 	if err := kubeClient.Update(context.Background(), current); err != nil {
 		t.Fatal(err)
@@ -397,7 +463,7 @@ func TestBackupSourceRetriesWithoutOverwritingConcurrentCronJobChanges(t *testin
 		t.Fatal(err)
 	}
 	env := current.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
-	if len(env) != 2 || env[0] != (core.EnvVar{Name: "BACKUP_SOURCE_DB_HOST_NAME", Value: "pg"}) || env[1] != (core.EnvVar{Name: "CONCURRENT", Value: "keep"}) {
+	if len(env) != 3 || env[0] != (core.EnvVar{Name: "BACKUP_SOURCE_DB_HOST_NAME", Value: "pg"}) || env[1] != (core.EnvVar{Name: "TZ", Value: "Asia/Tokyo"}) || env[2] != (core.EnvVar{Name: "CONCURRENT", Value: "keep"}) {
 		t.Fatal("retry did not update the backup source while preserving the concurrent edit")
 	}
 }

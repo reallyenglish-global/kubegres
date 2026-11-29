@@ -22,7 +22,7 @@ package resources_count_spec
 
 import (
 	"fmt"
-	"slices"
+	"regexp"
 
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
@@ -97,7 +97,14 @@ func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
 		return nil
 	}
 	env := current.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
-	want := reconcileBackupEnv(env, template.BackupSourceEnv(r.kubegresContext))
+	desired, err := r.resourcesCreator.DesiredBackupEnv()
+	if err != nil {
+		return err
+	}
+	want, err := reconcileBackupEnv(env, desired)
+	if err != nil {
+		return fmt.Errorf("backup CronJob %s host placement conflict: %w", current.Name, err)
+	}
 	if equality.Semantic.DeepEqual(env, want) {
 		return nil
 	}
@@ -110,40 +117,103 @@ func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
 	return nil
 }
 
-// Merge the creation-ordered tail into the deployed env. Keep the generated
-// prefix and externally added entries, rather than replacing the whole env.
-func reconcileBackupEnv(env, desired []core.EnvVar) []core.EnvVar {
-	managed := make(map[string]bool, len(desired))
-	for i, v := range desired {
-		managed[v.Name] = true
-		// The Pod template API defaults fieldRef.apiVersion; the CR does not.
-		if v.ValueFrom != nil && v.ValueFrom.FieldRef != nil && v.ValueFrom.FieldRef.APIVersion == "" {
-			desired[i] = *v.DeepCopy()
-			desired[i].ValueFrom.FieldRef.APIVersion = "v1"
-		}
-	}
-	start := slices.IndexFunc(env, func(v core.EnvVar) bool { return v.Name == ctx.EnvVarNameBackupSourceHost })
-	if start < 0 {
-		start = slices.IndexFunc(env, func(v core.EnvVar) bool { return managed[v.Name] })
-	}
-	if start < 0 {
-		start = len(env)
-	}
-	result := slices.Clone(env[:start])
-	for _, v := range env[start:] {
-		if !managed[v.Name] {
-			result = append(result, v)
+// A gap is the number of non-host entries before a host. Only host entries
+// can be written; all other entries are positional anchors, never desired values.
+func reconcileBackupEnv(env, desired []core.EnvVar) ([]core.EnvVar, error) {
+	const host = ctx.EnvVarNameBackupSourceHost
+	var other []core.EnvVar
+	var oldGaps []int
+	positions := map[string][]int{}
+	for _, v := range env {
+		if v.Name == host {
+			oldGaps = append(oldGaps, len(other))
 			continue
 		}
-		// Emit missing declarations before their next surviving neighbor. Entries
-		// already consumed (or surplus host overrides) need not be emitted twice.
-		i := slices.IndexFunc(desired, func(w core.EnvVar) bool { return w.Name == v.Name })
-		if i >= 0 {
-			result = append(result, desired[:i+1]...)
-			desired = desired[i+1:]
+		positions[v.Name] = append(positions[v.Name], len(other))
+		other = append(other, v)
+	}
+	total := map[string]int{}
+	for _, v := range desired {
+		if v.Name != host {
+			total[v.Name]++
 		}
 	}
-	return append(result, desired...)
+	before := map[string]int{}
+	var hosts []core.EnvVar
+	var gaps []int
+	for i, v := range desired {
+		if v.Name != host {
+			before[v.Name]++
+			continue
+		}
+		lo, hi, err := hostGapBounds(v, len(other), positions, total, before)
+		if err != nil {
+			return nil, err
+		}
+		index := len(hosts)
+		if index > 0 {
+			lo = max(lo, gaps[index-1])
+		}
+		gap := -1
+		switch {
+		case index < len(oldGaps) && lo <= oldGaps[index] && oldGaps[index] <= hi:
+			gap = oldGaps[index] // Keep externally interleaved env in its existing order.
+		case lo == hi:
+			gap = lo
+		case index > 0 && desired[i-1].Name == host && lo == gaps[index-1] && lo <= hi:
+			gap = lo // Consecutive declarations share the preceding host's gap.
+		default:
+			return nil, fmt.Errorf("no unambiguous gap for host declaration %d", index)
+		}
+		if v.ValueFrom != nil && v.ValueFrom.FieldRef != nil && v.ValueFrom.FieldRef.APIVersion == "" {
+			v = *v.DeepCopy()
+			v.ValueFrom.FieldRef.APIVersion = "v1"
+		}
+		hosts = append(hosts, v)
+		gaps = append(gaps, gap)
+	}
+	result := make([]core.EnvVar, 0, len(other)+len(hosts))
+	start := 0
+	for i, gap := range gaps {
+		result = append(result, other[start:gap]...)
+		result = append(result, hosts[i])
+		start = gap
+	}
+	return append(result, other[start:]...), nil
+}
+
+// Kubelet treats $$ as an escaped dollar; it is not a dependency on the
+// variable named by a following parenthesized string.
+var envExpansion = regexp.MustCompile(`\$\$|\$\(([^)]*)\)`)
+
+func hostGapBounds(host core.EnvVar, size int, positions map[string][]int, total, before map[string]int) (lo, hi int, err error) {
+	for _, ref := range envExpansion.FindAllStringSubmatch(host.Value, -1) {
+		name := ref[1]
+		if before[name] > 0 && len(positions[name]) == 0 {
+			return 0, 0, fmt.Errorf("missing expansion anchor %q", name)
+		}
+	}
+	hi = size
+	for name, count := range total {
+		ps := positions[name]
+		if len(ps) == 0 {
+			continue
+		} // Missing unrelated names are not ours to restore.
+		left, right := before[name], count-before[name]
+		if left > 0 && right > 0 && len(ps) < count {
+			return 0, 0, fmt.Errorf("missing occurrences of anchor %q", name)
+		}
+		// A valid gap leaves the required occurrences on their respective sides.
+		// Extra deployed duplicates can make several gaps valid; prefer the old
+		// gap in that case rather than identifying anchors by their values.
+		if left > 0 {
+			lo = max(lo, ps[min(left, len(ps))-1]+1)
+		}
+		if right > 0 {
+			hi = min(hi, ps[len(ps)-min(right, len(ps))])
+		}
+	}
+	return lo, hi, nil
 }
 
 // shouldUseEphemeralVolume keeps an existing configured PVC as the durable

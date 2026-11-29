@@ -193,18 +193,27 @@ func (r *ResourcesCreatorFromTemplate) CreateBackUpCronJob(configMapNameForBackU
 		backUpCronJobContainer.Image = backupSpec.Image
 	}
 	backUpCronJobContainer.VolumeMounts[0].MountPath = backupSpec.VolumeMount
-	backUpCronJobContainer.Env[0].ValueFrom = r.getEnvVar(ctx.EnvVarNameOfPostgresSuperUserPsw).ValueFrom
-	backUpCronJobContainer.Env[1].Value = postgres.Name
-	backUpCronJobContainer.Env[2].Value = backupSpec.VolumeMount
-	backUpCronJobContainer.Env = append(backUpCronJobContainer.Env[:3], BackupSourceEnv(r.kubegresContext)...)
-
+	backUpCronJobContainer.Env = r.backupEnv(backUpCronJobContainer.Env)
 	return backUpCronJob, nil
 }
 
-// BackupSourceEnv is the ordered tail of a fresh backup container environment:
-// a generated fallback followed by the user's declarations (including duplicates).
-func BackupSourceEnv(kctx ctx.KubegresContext) []core.EnvVar {
-	return append([]core.EnvVar{{Name: ctx.EnvVarNameBackupSourceHost, Value: kctx.GetBackupSourceHostName()}}, kctx.Kubegres.Spec.Env...)
+// DesiredBackupEnv renders the same ordered environment as creation, without
+// consulting storage or other unrelated CronJob configuration.
+func (r *ResourcesCreatorFromTemplate) DesiredBackupEnv() ([]core.EnvVar, error) {
+	job, err := r.templateFromFiles.LoadBackUpCronJob()
+	if err != nil {
+		return nil, err
+	}
+	return r.backupEnv(job.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env), nil
+}
+
+func (r *ResourcesCreatorFromTemplate) backupEnv(env []core.EnvVar) []core.EnvVar {
+	pg := r.kubegresContext.Kubegres
+	env[0].ValueFrom = r.getEnvVar(ctx.EnvVarNameOfPostgresSuperUserPsw).ValueFrom
+	env[1].Value = pg.Name
+	env[2].Value = pg.Spec.Backup.VolumeMount
+	env[3].Value = r.kubegresContext.GetBackupSourceHostName()
+	return append(env, pg.Spec.Env...)
 }
 
 func (r *ResourcesCreatorFromTemplate) initService(service *core.Service) {
