@@ -196,13 +196,8 @@ func (r *ResourcesCreatorFromTemplate) CreateBackUpCronJob(configMapNameForBackU
 	backUpCronJobContainer.Env[0].ValueFrom = r.getEnvVar(ctx.EnvVarNameOfPostgresSuperUserPsw).ValueFrom
 	backUpCronJobContainer.Env[1].Value = postgres.Name
 	backUpCronJobContainer.Env[2].Value = backupSpec.VolumeMount
+	backUpCronJobContainer.Env[3].Value = r.kubegresContext.GetBackupSourceHostName()
 	backUpCronJobContainer.Env = append(backUpCronJobContainer.Env, r.kubegresContext.Kubegres.Spec.Env...)
-
-	backSourceDbHostName := r.kubegresContext.GetServiceResourceName(false)
-	if *postgres.Spec.Replicas == 1 {
-		backSourceDbHostName = r.kubegresContext.GetServiceResourceName(true)
-	}
-	backUpCronJobContainer.Env[3].Value = backSourceDbHostName
 
 	return backUpCronJob, nil
 }

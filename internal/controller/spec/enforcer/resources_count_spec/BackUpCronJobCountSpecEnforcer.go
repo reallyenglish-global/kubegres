@@ -21,14 +21,18 @@ limitations under the License.
 package resources_count_spec
 
 import (
+	"fmt"
+
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"reactive-tech.io/kubegres/internal/controller/ctx"
 	"reactive-tech.io/kubegres/internal/controller/spec/template"
 	states2 "reactive-tech.io/kubegres/internal/controller/states"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type BackUpCronJobCountSpecEnforcer struct {
@@ -58,7 +62,7 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 			return err
 		}
 		if !hasSpecChanged {
-			return nil
+			return r.reconcileBackupSourceHost()
 		}
 
 		if err := r.deleteCronJob(); err != nil {
@@ -82,6 +86,46 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 	}
 
 	return r.deployCronJob(cronJob)
+}
+
+// Change the template for future Jobs without replacing the CronJob or its Jobs.
+func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
+	const name = ctx.EnvVarNameBackupSourceHost
+	// Custom env is appended at creation; don't change an explicit operator override.
+	for _, env := range r.kubegresContext.Kubegres.Spec.Env {
+		if env.Name == name {
+			return nil
+		}
+	}
+
+	current := r.resourcesStates.BackUp.DeployedCronJob
+	if !metav1.IsControlledBy(current, r.kubegresContext.Kubegres) {
+		return nil
+	}
+	env := current.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
+	want := core.EnvVar{Name: name, Value: r.kubegresContext.GetBackupSourceHostName()}
+	index := -1
+	for i := len(env) - 1; i >= 0; i-- {
+		if env[i].Name == name {
+			if env[i] == want {
+				return nil
+			}
+			index = i
+			break
+		}
+	}
+	updated := current.DeepCopy()
+	container := &updated.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
+	if index == -1 {
+		container.Env = append(container.Env, want)
+	} else {
+		container.Env[index] = want
+	}
+	patch := client.MergeFromWithOptions(current, client.MergeFromWithOptimisticLock{})
+	if err := r.kubegresContext.Client.Patch(r.kubegresContext.Ctx, updated, patch); err != nil {
+		return fmt.Errorf("update backup CronJob source host: %w", err)
+	}
+	return nil
 }
 
 // shouldUseEphemeralVolume keeps an existing configured PVC as the durable
