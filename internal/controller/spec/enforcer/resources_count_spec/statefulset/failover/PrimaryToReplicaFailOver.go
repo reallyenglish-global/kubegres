@@ -306,11 +306,12 @@ func (r *PrimaryToReplicaFailOver) promoteReplicaToPrimaryFor(newPrimary statefu
 	newPrimaryContainer.Resources = r.kubegresContext.Kubegres.Spec.ResourcesForPrimary()
 	newPrimaryContainer.VolumeMounts = append(newPrimaryContainer.VolumeMounts, volumeMount)
 
-	newPrimaryContainer.Lifecycle = &core.Lifecycle{
-		PostStart: &core.LifecycleHandler{
-			Exec: &core.ExecAction{
-				Command: []string{"sh", "-c", "/tmp/promote_replica_to_primary.sh"},
-			},
+	if newPrimaryContainer.Lifecycle == nil {
+		newPrimaryContainer.Lifecycle = &core.Lifecycle{}
+	}
+	newPrimaryContainer.Lifecycle.PostStart = &core.LifecycleHandler{
+		Exec: &core.ExecAction{
+			Command: []string{"sh", "-c", "/tmp/promote_replica_to_primary.sh"},
 		},
 	}
 
