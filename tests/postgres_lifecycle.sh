@@ -139,8 +139,8 @@ manager rollout status deployment/kubegres-controller-manager --timeout=120s
 sql "$replica" 'INSERT INTO lifecycle_marker VALUES (2)'
 new_replica_ready() { local p; p=$(role replica) && [[ -n $p && $p != "$replica" ]] && expect "$p" "$rows" '1,2'; }
 until_ok new_replica_ready
-[[ $(uid "pod/$replica") == "$promoted_uid" && $(revision) == "$promoted_revision" ]]
-echo 'Verified both lifecycle hooks across operator restart during promotion without another primary rollout'
+no_active_operation() { local active; active=$(step) && [[ -z "$active" ]]; }
+until_ok no_active_operation
 echo 'Verified promotion, post-promotion write and new standby replay'
 cron=$(k get cronjob -o jsonpath='{.items[0].metadata.name}')
 k create job --from="cronjob/$cron" backup-check
@@ -171,3 +171,7 @@ k exec restore -- bash -euo pipefail -c '
 '
 [[ $(k exec restore -- psql -XAt -U restore_admin -d postgres -c "$rows") == '1,2' ]]
 echo 'Verified CronJob dump restored both markers on a fresh PostgreSQL server'
+[[ $(uid "pod/$replica") == "$promoted_uid" && $(revision) == "$promoted_revision" ]]
+[[ $(k get pod "$replica" -o "jsonpath=$pre_stop_path") == "$expected_pre_stop" ]]
+[[ $(k get pod "$replica" -o jsonpath='{.spec.containers[0].lifecycle.postStart.exec.command[2]}') == '/tmp/promote_replica_to_primary.sh' ]]
+echo 'Verified both lifecycle hooks across operator restart during promotion without another primary rollout'
