@@ -144,5 +144,12 @@ jobs:
           version: v3.11.1
       - name: Lint chart
         run: helm lint charts/kubegres
-      - name: Render chart including CRDs
-        run: helm template kubegres charts/kubegres --namespace kubegres-system --kube-version 1.27.0 --include-crds
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install PyYAML==6.0.2
+      - name: Compare rendered CRDs with generated definitions
+        run: |
+          set -o pipefail
+          helm template kubegres charts/kubegres --namespace kubegres-system --kube-version 1.27.0 --include-crds |
+            python3 hack/verify_helm_crds.py

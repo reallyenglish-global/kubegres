@@ -1,7 +1,8 @@
 # Kubegres Helm chart
 
-This chart installs the Kubegres operator and its `kubegres.reactive-tech.io` CRD.
-It is maintained in the Kubegres repository so the chart, CRD, RBAC, and controller
+This chart installs the Kubegres operator and the `Kubegres`,
+`MaintenanceOperation`, and `MajorUpgrade` CRDs in `kubegres.reactive-tech.io`.
+It is maintained in the Kubegres repository so the chart, CRDs, RBAC, and controller
 image can be reviewed and released together.
 
 ## Install
@@ -24,10 +25,18 @@ helm upgrade --install kubegres ./charts/kubegres \
 
 ## CRD lifecycle
 
-Helm installs the CRD from `crds/kubegres.yaml`, but Helm does not upgrade or delete
-CRDs automatically. Review and apply CRD changes separately before upgrading a chart
-that contains a schema change. Kubegres custom resources are namespaced and can be
-created after the operator is ready.
+Helm installs the CRDs in `crds/` on a fresh install but does not upgrade or
+delete them. For an existing installation, review the CRD changes and apply the
+definitions from the same chart version before upgrading the operator:
+
+```sh
+kubectl apply --server-side -f ./charts/kubegres/crds/
+```
+
+Resolve any field-manager conflicts before proceeding; do not delete existing
+CRDs to upgrade them. Wait for the CRDs to be established before creating
+resources. Installing the operation CRDs registers their API types; it does not
+enable execution. That depends on the capabilities of the operator image.
 
 ## Configuration
 
