@@ -54,6 +54,7 @@ const (
 	DefaultDatabaseVolumeMount             = "/var/lib/postgresql/data"
 	DefaultDatabaseFolder                  = "pgdata"
 	EnvVarNamePgData                       = "PGDATA"
+	EnvVarNameBackupSourceHost             = "BACKUP_SOURCE_DB_HOST_NAME"
 	EnvVarNameOfPostgresSuperUserPsw       = "POSTGRES_PASSWORD"
 	EnvVarNameOfPostgresReplicationUserPsw = "POSTGRES_REPLICATION_PASSWORD"
 )
@@ -63,6 +64,11 @@ func (r *KubegresContext) GetServiceResourceName(isPrimary bool) string {
 		return r.Kubegres.Name
 	}
 	return r.Kubegres.Name + "-replica"
+}
+
+func (r *KubegresContext) GetBackupSourceHostName() string {
+	replicas := r.Kubegres.Spec.Replicas
+	return r.GetServiceResourceName(replicas != nil && *replicas == 1)
 }
 
 func (r *KubegresContext) GetStatefulSetResourceName(instanceIndex int32) string {

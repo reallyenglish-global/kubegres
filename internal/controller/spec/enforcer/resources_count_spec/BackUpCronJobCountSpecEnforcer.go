@@ -21,14 +21,20 @@ limitations under the License.
 package resources_count_spec
 
 import (
+	"fmt"
+	"regexp"
+
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"reactive-tech.io/kubegres/internal/controller/ctx"
 	"reactive-tech.io/kubegres/internal/controller/spec/template"
 	states2 "reactive-tech.io/kubegres/internal/controller/states"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type BackUpCronJobCountSpecEnforcer struct {
@@ -58,7 +64,7 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 			return err
 		}
 		if !hasSpecChanged {
-			return nil
+			return r.reconcileBackupSourceHost()
 		}
 
 		if err := r.deleteCronJob(); err != nil {
@@ -82,6 +88,130 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 	}
 
 	return r.deployCronJob(cronJob)
+}
+
+// Change the template for future Jobs without replacing the CronJob or its Jobs.
+func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
+	current := r.resourcesStates.BackUp.DeployedCronJob
+	if !metav1.IsControlledBy(current, r.kubegresContext.Kubegres) {
+		return nil
+	}
+	env := current.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
+	desired, err := r.resourcesCreator.DesiredBackupEnv()
+	if err != nil {
+		return err
+	}
+	want, err := reconcileBackupEnv(env, desired)
+	if err != nil {
+		return fmt.Errorf("backup CronJob %s host placement conflict: %w", current.Name, err)
+	}
+	if equality.Semantic.DeepEqual(env, want) {
+		return nil
+	}
+	updated := current.DeepCopy()
+	updated.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = want
+	patch := client.MergeFromWithOptions(current, client.MergeFromWithOptimisticLock{})
+	if err := r.kubegresContext.Client.Patch(r.kubegresContext.Ctx, updated, patch); err != nil {
+		return fmt.Errorf("update backup CronJob source host: %w", err)
+	}
+	return nil
+}
+
+// A gap is the number of non-host entries before a host. Only host entries
+// can be written; all other entries are positional anchors, never desired values.
+func reconcileBackupEnv(env, desired []core.EnvVar) ([]core.EnvVar, error) {
+	const host = ctx.EnvVarNameBackupSourceHost
+	var other []core.EnvVar
+	var oldGaps []int
+	positions := map[string][]int{}
+	for _, v := range env {
+		if v.Name == host {
+			oldGaps = append(oldGaps, len(other))
+			continue
+		}
+		positions[v.Name] = append(positions[v.Name], len(other))
+		other = append(other, v)
+	}
+	total := map[string]int{}
+	for _, v := range desired {
+		if v.Name != host {
+			total[v.Name]++
+		}
+	}
+	before := map[string]int{}
+	var hosts []core.EnvVar
+	var gaps []int
+	for _, v := range desired {
+		if v.Name != host {
+			before[v.Name]++
+			continue
+		}
+		lo, hi, err := hostGapBounds(v, len(other), positions, total, before)
+		if err != nil {
+			return nil, err
+		}
+		index := len(hosts)
+		if index > 0 {
+			lo = max(lo, gaps[index-1])
+		}
+		gap := -1
+		switch {
+		case index < len(oldGaps) && lo <= oldGaps[index] && oldGaps[index] <= hi:
+			gap = oldGaps[index] // Keep externally interleaved env in its existing order.
+		case lo == hi:
+			gap = lo
+		default:
+			return nil, fmt.Errorf("no unambiguous gap for host declaration %d", index)
+		}
+		if v.ValueFrom != nil && v.ValueFrom.FieldRef != nil && v.ValueFrom.FieldRef.APIVersion == "" {
+			v = *v.DeepCopy()
+			v.ValueFrom.FieldRef.APIVersion = "v1"
+		}
+		hosts = append(hosts, v)
+		gaps = append(gaps, gap)
+	}
+	result := make([]core.EnvVar, 0, len(other)+len(hosts))
+	start := 0
+	for i, gap := range gaps {
+		result = append(result, other[start:gap]...)
+		result = append(result, hosts[i])
+		start = gap
+	}
+	return append(result, other[start:]...), nil
+}
+
+// Kubelet treats $$ as an escaped dollar; it is not a dependency on the
+// variable named by a following parenthesized string.
+var envExpansion = regexp.MustCompile(`\$\$|\$\(([^)]*)\)`)
+
+func hostGapBounds(host core.EnvVar, size int, positions map[string][]int, total, before map[string]int) (lo, hi int, err error) {
+	for _, ref := range envExpansion.FindAllStringSubmatch(host.Value, -1) {
+		name := ref[1]
+		if before[name] > 0 && len(positions[name]) == 0 {
+			return 0, 0, fmt.Errorf("missing expansion anchor %q", name)
+		}
+	}
+	hi = size
+	for name, count := range total {
+		ps := positions[name]
+		if len(ps) == 0 {
+			continue
+		} // Missing unrelated names are not ours to restore.
+		left, right := before[name], count-before[name]
+		if left > 0 && right > 0 && len(ps) < count {
+			return 0, 0, fmt.Errorf("missing occurrences of anchor %q", name)
+		}
+		// A valid gap leaves the required occurrences on their respective sides.
+		// Extra deployed duplicates can make several gaps valid; prefer the old
+		// gap in that case rather than identifying anchors by their values.
+		if left > 0 {
+			lo = max(lo, ps[min(left, len(ps))-1]+1)
+		}
+		if right > 0 {
+			hi = min(hi, ps[len(ps)-min(right, len(ps))])
+		}
+	}
+	return lo, hi, nil
 }
 
 // shouldUseEphemeralVolume keeps an existing configured PVC as the durable
