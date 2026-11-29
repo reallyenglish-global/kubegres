@@ -73,25 +73,30 @@ func (r *SpecChecker) CheckSpec() (SpecCheckResult, error) {
 		if spec.Database.VolumeMount != primaryVolumeMount {
 
 			specCheckResult.HasSpecFatalError = true
+			requestedMount := spec.Database.VolumeMount
+			if err := r.rollbackDatabaseField("spec.database.volumeMount", func(spec *postgresV1.KubegresSpec) {
+				spec.Database.VolumeMount = primaryVolumeMount
+			}); err != nil {
+				return specCheckResult, err
+			}
 			specCheckResult.FatalErrorMessage = r.createErrMsgSpecCannotBeChanged("spec.database.volumeMount",
-				primaryVolumeMount, spec.Database.VolumeMount,
+				primaryVolumeMount, requestedMount,
 				"Otherwise, the cluster of PostgreSql servers risk of being inconsistent.")
-
-			r.kubegresContext.Kubegres.Spec.Database.VolumeMount = primaryVolumeMount
-			r.updateKubegresSpec("spec.database.volumeMount", primaryVolumeMount)
 		}
 
 		primaryStorageClassName := primaryStatefulSetSpec.VolumeClaimTemplates[0].Spec.StorageClassName
 		if *spec.Database.StorageClassName != *primaryStorageClassName {
 
 			specCheckResult.HasSpecFatalError = true
+			requestedClass := *spec.Database.StorageClassName
+			if err := r.rollbackDatabaseField("spec.database.storageClassName", func(spec *postgresV1.KubegresSpec) {
+				spec.Database.StorageClassName = primaryStorageClassName
+			}); err != nil {
+				return specCheckResult, err
+			}
 			specCheckResult.FatalErrorMessage = r.createErrMsgSpecCannotBeChanged("spec.database.storageClassName",
-				*primaryStorageClassName,
-				*spec.Database.StorageClassName,
+				*primaryStorageClassName, requestedClass,
 				"Otherwise, the cluster of PostgreSql servers risk of being inconsistent.")
-
-			r.kubegresContext.Kubegres.Spec.Database.StorageClassName = primaryStorageClassName
-			r.updateKubegresSpec("spec.database.storageClassName", *primaryStorageClassName)
 		}
 
 		primaryStorageSizeQuantity := primaryStatefulSetSpec.VolumeClaimTemplates[0].Spec.Resources.Requests[v1.ResourceStorage]
@@ -102,21 +107,27 @@ func (r *SpecChecker) CheckSpec() (SpecCheckResult, error) {
 			specCheckResult.FatalErrorMessage = r.logSpecErrMsg("The value of 'spec.database.size' is not a valid Kubernetes storage quantity: " + parseErr.Error())
 		} else if spec.Database.Size != primaryStorageSize && desiredStorageSize.Cmp(primaryStorageSizeQuantity) < 0 {
 			specCheckResult.HasSpecFatalError = true
+			requestedSize := spec.Database.Size
+			if err := r.rollbackDatabaseField("spec.database.size", func(spec *postgresV1.KubegresSpec) {
+				spec.Database.Size = primaryStorageSize
+			}); err != nil {
+				return specCheckResult, err
+			}
 			specCheckResult.FatalErrorMessage = r.createErrMsgSpecCannotBeChanged("spec.database.size",
-				primaryStorageSize, spec.Database.Size,
+				primaryStorageSize, requestedSize,
 				"Persistent volumes can only be expanded, never shrunk.")
-			spec.Database.Size = primaryStorageSize
-			r.updateKubegresSpec("spec.database.size", primaryStorageSize)
 		} else if spec.Database.Size != primaryStorageSize && !r.doesStorageClassAllowVolumeExpansion() {
 
 			specCheckResult.HasSpecFatalError = true
+			requestedSize := spec.Database.Size
+			if err := r.rollbackDatabaseField("spec.database.size", func(spec *postgresV1.KubegresSpec) {
+				spec.Database.Size = primaryStorageSize
+			}); err != nil {
+				return specCheckResult, err
+			}
 			specCheckResult.FatalErrorMessage = r.createErrMsgSpecCannotBeChanged("spec.database.size",
-				primaryStorageSize,
-				spec.Database.Size,
+				primaryStorageSize, requestedSize,
 				"The StorageClass does not allow volume expansion. The option AllowVolumeExpansion is set to false.")
-
-			spec.Database.Size = primaryStorageSize
-			r.updateKubegresSpec("spec.database.size", primaryStorageSize)
 
 			// TODO: condition to remove when Kubernetes allows updating storage size in StatefulSet (see https://github.com/kubernetes/enhancements/pull/2842)
 			// PVC expansion is handled by StorageClassSizeSpecEnforcer. Do not
@@ -212,11 +223,17 @@ func (r *SpecChecker) CheckSpec() (SpecCheckResult, error) {
 	return specCheckResult, nil
 }
 
-func (r *SpecChecker) updateKubegresSpec(specName string, specValue string) {
-	err := r.kubegresContext.Client.Update(r.kubegresContext.Ctx, r.kubegresContext.Kubegres)
-	if err != nil {
-		r.kubegresContext.Log.Error(err, "Unable to rollback the value of '"+specName+"' to '"+specValue+"'")
+func (r *SpecChecker) rollbackDatabaseField(field string, correct func(*postgresV1.KubegresSpec)) error {
+	current := r.kubegresContext.Kubegres
+	corrected := current.DeepCopy()
+	correct(&corrected.Spec)
+	// Keep the observed resourceVersion so a concurrent user edit causes a
+	// conflict. The next reconcile recomputes the correction from a new read.
+	if err := r.kubegresContext.Client.Update(r.kubegresContext.Ctx, corrected); err != nil {
+		return fmt.Errorf("persist rollback of %s: %w", field, err)
 	}
+	*current = *corrected
+	return nil
 }
 
 // Backup storage error messages are exported so integration tests can assert
