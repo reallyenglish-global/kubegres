@@ -62,6 +62,9 @@ metadata: {name: lifecycle}
 spec:
   replicas: 2
   image: $image
+  # A primary deletion may legitimately trigger automatic failover. Isolate
+  # same-PVC replacement from the promotion exercised afterwards.
+  failover: {isDisabled: true}
   database: {size: 256Mi}
   backup: {schedule: '0 0 1 1 *', pvcName: backups, volumeMount: /backups}
   env:
@@ -104,7 +107,9 @@ until_ok replaced
 until_ok expect "$primary" "$rows" 1
 [[ $(claim) == "$pvc" && $(uid "pvc/$pvc") == "$pvuid" ]]
 echo 'Verified marker on replacement pod with original PVC'
-k patch kubegres lifecycle --type=merge -p "{\"spec\":{\"failover\":{\"promotePod\":\"$replica\"}}}"
+until_ok ready_role primary
+until_ok expect "$primary" "SELECT count(*) FROM pg_stat_replication WHERE state='streaming'" 1
+k patch kubegres lifecycle --type=merge -p "{\"spec\":{\"failover\":{\"isDisabled\":false,\"promotePod\":\"$replica\"}}}"
 promoted() { [[ $(role primary) == "$replica" ]] && expect "$replica" 'SELECT pg_is_in_recovery()' f; }
 until_ok promoted
 sql "$replica" 'INSERT INTO lifecycle_marker VALUES (2)'
