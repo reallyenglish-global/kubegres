@@ -196,10 +196,15 @@ func (r *ResourcesCreatorFromTemplate) CreateBackUpCronJob(configMapNameForBackU
 	backUpCronJobContainer.Env[0].ValueFrom = r.getEnvVar(ctx.EnvVarNameOfPostgresSuperUserPsw).ValueFrom
 	backUpCronJobContainer.Env[1].Value = postgres.Name
 	backUpCronJobContainer.Env[2].Value = backupSpec.VolumeMount
-	backUpCronJobContainer.Env[3].Value = r.kubegresContext.GetBackupSourceHostName()
-	backUpCronJobContainer.Env = append(backUpCronJobContainer.Env, r.kubegresContext.Kubegres.Spec.Env...)
+	backUpCronJobContainer.Env = append(backUpCronJobContainer.Env[:3], BackupSourceEnv(r.kubegresContext)...)
 
 	return backUpCronJob, nil
+}
+
+// BackupSourceEnv is the ordered tail of a fresh backup container environment:
+// a generated fallback followed by the user's declarations (including duplicates).
+func BackupSourceEnv(kctx ctx.KubegresContext) []core.EnvVar {
+	return append([]core.EnvVar{{Name: ctx.EnvVarNameBackupSourceHost, Value: kctx.GetBackupSourceHostName()}}, kctx.Kubegres.Spec.Env...)
 }
 
 func (r *ResourcesCreatorFromTemplate) initService(service *core.Service) {

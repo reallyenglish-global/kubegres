@@ -22,6 +22,7 @@ package resources_count_spec
 
 import (
 	"fmt"
+	"slices"
 
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
@@ -91,48 +92,58 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 
 // Change the template for future Jobs without replacing the CronJob or its Jobs.
 func (r *BackUpCronJobCountSpecEnforcer) reconcileBackupSourceHost() error {
-	const name = ctx.EnvVarNameBackupSourceHost
-	want := core.EnvVar{Name: name, Value: r.kubegresContext.GetBackupSourceHostName()}
-	// Creation appends spec.env after the generated host; the last declaration wins.
-	for _, env := range r.kubegresContext.Kubegres.Spec.Env {
-		if env.Name == name {
-			want = env
-		}
-	}
-
-	// The API server defaults fieldRef.apiVersion on CronJobs, not on the CR.
-	if want.ValueFrom != nil && want.ValueFrom.FieldRef != nil && want.ValueFrom.FieldRef.APIVersion == "" {
-		want = *want.DeepCopy()
-		want.ValueFrom.FieldRef.APIVersion = "v1"
-	}
-
 	current := r.resourcesStates.BackUp.DeployedCronJob
 	if !metav1.IsControlledBy(current, r.kubegresContext.Kubegres) {
 		return nil
 	}
 	env := current.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
-	index := -1
-	for i := len(env) - 1; i >= 0; i-- {
-		if env[i].Name == name {
-			if equality.Semantic.DeepEqual(env[i], want) {
-				return nil
-			}
-			index = i
-			break
-		}
+	want := reconcileBackupEnv(env, template.BackupSourceEnv(r.kubegresContext))
+	if equality.Semantic.DeepEqual(env, want) {
+		return nil
 	}
 	updated := current.DeepCopy()
-	container := &updated.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
-	if index == -1 {
-		container.Env = append(container.Env, want)
-	} else {
-		container.Env[index] = want
-	}
+	updated.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = want
 	patch := client.MergeFromWithOptions(current, client.MergeFromWithOptimisticLock{})
 	if err := r.kubegresContext.Client.Patch(r.kubegresContext.Ctx, updated, patch); err != nil {
 		return fmt.Errorf("update backup CronJob source host: %w", err)
 	}
 	return nil
+}
+
+// Merge the creation-ordered tail into the deployed env. Keep the generated
+// prefix and externally added entries, rather than replacing the whole env.
+func reconcileBackupEnv(env, desired []core.EnvVar) []core.EnvVar {
+	managed := make(map[string]bool, len(desired))
+	for i, v := range desired {
+		managed[v.Name] = true
+		// The Pod template API defaults fieldRef.apiVersion; the CR does not.
+		if v.ValueFrom != nil && v.ValueFrom.FieldRef != nil && v.ValueFrom.FieldRef.APIVersion == "" {
+			desired[i] = *v.DeepCopy()
+			desired[i].ValueFrom.FieldRef.APIVersion = "v1"
+		}
+	}
+	start := slices.IndexFunc(env, func(v core.EnvVar) bool { return v.Name == ctx.EnvVarNameBackupSourceHost })
+	if start < 0 {
+		start = slices.IndexFunc(env, func(v core.EnvVar) bool { return managed[v.Name] })
+	}
+	if start < 0 {
+		start = len(env)
+	}
+	result := slices.Clone(env[:start])
+	for _, v := range env[start:] {
+		if !managed[v.Name] {
+			result = append(result, v)
+			continue
+		}
+		// Emit missing declarations before their next surviving neighbor. Entries
+		// already consumed (or surplus host overrides) need not be emitted twice.
+		i := slices.IndexFunc(desired, func(w core.EnvVar) bool { return w.Name == v.Name })
+		if i >= 0 {
+			result = append(result, desired[:i+1]...)
+			desired = desired[i+1:]
+		}
+	}
+	return append(result, desired...)
 }
 
 // shouldUseEphemeralVolume keeps an existing configured PVC as the durable

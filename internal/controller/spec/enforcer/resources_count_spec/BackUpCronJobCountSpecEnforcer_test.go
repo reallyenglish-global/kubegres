@@ -175,6 +175,9 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 			}
 			container := &cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
 			container.Env = []core.EnvVar{{Name: "UNRELATED", Value: "keep"}}
+			if tc.customHost {
+				container.Env = append(container.Env, core.EnvVar{Name: hostEnv, Value: "pg"})
+			}
 			if tc.oldHost != "" {
 				container.Env = append(container.Env, core.EnvVar{Name: hostEnv, Value: tc.oldHost})
 			}
@@ -197,7 +200,11 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 			}
 			updated := read()
 			env := updated.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
-			if len(env) != 2 || env[1].Name != hostEnv || env[1].Value != tc.wantHost || env[0] != (core.EnvVar{Name: "UNRELATED", Value: "keep"}) || *deleted || updated.UID != before.UID {
+			wantLength := 2
+			if tc.customHost {
+				wantLength++
+			}
+			if len(env) != wantLength || env[len(env)-1].Name != hostEnv || env[len(env)-1].Value != tc.wantHost || env[0] != (core.EnvVar{Name: "UNRELATED", Value: "keep"}) || *deleted || updated.UID != before.UID {
 				t.Fatalf("CronJob must keep its identity and unrelated env and set backup host to %q; got env %+v", tc.wantHost, env)
 			}
 			if (updated.ResourceVersion != before.ResourceVersion) != (tc.oldHost != tc.wantHost) {
@@ -209,6 +216,69 @@ func TestBackupSourceFollowsReplicaCountWithoutReplacingCronJob(t *testing.T) {
 			}
 			if read().ResourceVersion != updated.ResourceVersion {
 				t.Fatal("second reconcile updated a converged CronJob")
+			}
+		})
+	}
+}
+
+// Compare the serialized environment to creation: kubelet expands $(VAR) in
+// declaration order and skips an optional SecretKeyRef when its key is absent.
+func TestBackupSourceMatchesFreshTemplate(t *testing.T) {
+	const host = ctx.EnvVarNameBackupSourceHost
+	endpoint := core.EnvVar{Name: "DB_ENDPOINT", Value: "upstream"}
+	expression := core.EnvVar{Name: host, Value: "$(DB_ENDPOINT)"}
+	optional := true
+	ref := core.EnvVar{Name: host, ValueFrom: &core.EnvVarSource{SecretKeyRef: &core.SecretKeySelector{LocalObjectReference: core.LocalObjectReference{Name: "backup"}, Key: "absent", Optional: &optional}}}
+	for _, tc := range []struct {
+		name     string
+		old, new []core.EnvVar
+		replicas int32
+	}{
+		{"add expression after its dependency", []core.EnvVar{endpoint}, []core.EnvVar{endpoint, expression}, 2},
+		{"scale down with unchanged optional key", []core.EnvVar{ref}, []core.EnvVar{ref}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pg, _ := newEphemeralBackUpFixture()
+			replicas := int32(2)
+			pg.Spec.Replicas = &replicas
+			pg.Spec.Env = tc.old
+			pg.Spec.Backup.Size = "1Gi"
+			creator := template.CreateResourcesCreatorFromTemplate(ctx.KubegresContext{Kubegres: pg}, template.CustomConfigSpecHelper{}, template.ResourceTemplateLoader{})
+			fresh := func() *batch.CronJob {
+				t.Helper()
+				cj, err := creator.CreateBackUpCronJob("base-config-pg", true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &cj
+			}
+			old := fresh()
+			old.UID = "existing"
+			extra := core.EnvVar{Name: "EXTERNAL", Value: "keep"}
+			ctn := &old.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
+			ctn.Env = append([]core.EnvVar{extra}, ctn.Env...)
+			enforcer, _ := newBackUpEnforcerForTest(t, pg, old, nil, errors.New("unexpected deletion"))
+			c := enforcer.kubegresContext.Client
+			replicas = tc.replicas
+			pg.Spec.Env = tc.new
+			want := append([]core.EnvVar{extra}, fresh().Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env...)
+			for pass := 1; pass <= 2; pass++ {
+				before := enforcer.resourcesStates.BackUp.DeployedCronJob
+				if err := enforcer.EnforceSpec(); err != nil {
+					t.Fatal(err)
+				}
+				after := &batch.CronJob{}
+				if err := c.Get(context.Background(), client.ObjectKeyFromObject(old), after); err != nil {
+					t.Fatal(err)
+				}
+				got := after.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("reconciled env = %v; fresh env with external entry = %v", got, want)
+				}
+				if after.UID != old.UID || (before.ResourceVersion == after.ResourceVersion) != (pass == 2) {
+					t.Fatalf("unexpected identity or write on pass %d", pass)
+				}
+				enforcer.resourcesStates.BackUp.DeployedCronJob = after
 			}
 		})
 	}
@@ -257,7 +327,8 @@ func TestBackupSourceOverrideTransitions(t *testing.T) {
 			}
 			after := read()
 			env := after.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env
-			if len(env) != 1 || !reflect.DeepEqual(env[0], tc.want) {
+			wantEnv := append([]core.EnvVar{literal("pg")}, tc.overrides...)
+			if !reflect.DeepEqual(env, wantEnv) || !reflect.DeepEqual(env[len(env)-1], tc.want) {
 				t.Fatalf("%s: got env %+v, want %+v", tc.name, env, tc.want)
 			}
 			if pass == 2 && after.ResourceVersion != before.ResourceVersion {
@@ -280,7 +351,7 @@ func TestBackupSourceDefaultedFieldRefIsConverged(t *testing.T) {
 	kubegres.Spec.Env = []core.EnvVar{host}
 	deployed := host.DeepCopy()
 	deployed.ValueFrom.FieldRef.APIVersion = "v1" // Defaulted by the Kubernetes API on the CronJob.
-	cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = []core.EnvVar{*deployed}
+	cronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = []core.EnvVar{{Name: host.Name, Value: "pg-replica"}, *deployed}
 	enforcer, _ := newBackUpEnforcerForTest(t, kubegres, cronJob, nil, errors.New("unexpected deletion"))
 	before := cronJob.ResourceVersion
 	if err := enforcer.EnforceSpec(); err != nil {
