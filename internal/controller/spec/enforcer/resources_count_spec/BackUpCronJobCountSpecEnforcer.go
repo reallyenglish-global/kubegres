@@ -141,7 +141,7 @@ func reconcileBackupEnv(env, desired []core.EnvVar) ([]core.EnvVar, error) {
 	before := map[string]int{}
 	var hosts []core.EnvVar
 	var gaps []int
-	for i, v := range desired {
+	for _, v := range desired {
 		if v.Name != host {
 			before[v.Name]++
 			continue
@@ -160,8 +160,6 @@ func reconcileBackupEnv(env, desired []core.EnvVar) ([]core.EnvVar, error) {
 			gap = oldGaps[index] // Keep externally interleaved env in its existing order.
 		case lo == hi:
 			gap = lo
-		case index > 0 && desired[i-1].Name == host && lo == gaps[index-1] && lo <= hi:
-			gap = lo // Consecutive declarations share the preceding host's gap.
 		default:
 			return nil, fmt.Errorf("no unambiguous gap for host declaration %d", index)
 		}

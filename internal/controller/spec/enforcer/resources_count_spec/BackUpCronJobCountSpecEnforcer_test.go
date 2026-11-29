@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	batch "k8s.io/api/batch/v1"
@@ -231,6 +232,18 @@ func TestBackupSourceOwnsOnlyHostEntries(t *testing.T) {
 	endpoint := core.EnvVar{Name: "DB_ENDPOINT", Value: "pg-alternate"}
 	expr := host("$(DB_ENDPOINT)")
 	consumer := core.EnvVar{Name: "DSN", Value: "postgres://$(BACKUP_SOURCE_DB_HOST_NAME)"}
+	// Start from the rendered single-instance environment, then simulate an
+	// injector appending a consumer or a dependency unknown to the creator.
+	pg, _ := newEphemeralBackUpFixture()
+	single := int32(1)
+	pg.Spec.Replicas = &single
+	creator := template.CreateResourcesCreatorFromTemplate(ctx.KubegresContext{Kubegres: pg}, template.CustomConfigSpecHelper{}, template.ResourceTemplateLoader{})
+	generated, err := creator.DesiredBackupEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := func(v core.EnvVar) []core.EnvVar { return append(generated[:len(generated):len(generated)], v) }
+
 	for _, tc := range []struct {
 		name             string
 		replicas         int32
@@ -244,6 +257,8 @@ func TestBackupSourceOwnsOnlyHostEntries(t *testing.T) {
 		{"insert before subsequent consumer", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg"), endpoint, consumer}, []core.EnvVar{host("pg"), endpoint, expr, consumer}, false},
 		{"reuse existing valid gap", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg"), endpoint, ext, host("old"), consumer}, []core.EnvVar{host("pg"), endpoint, ext, expr, consumer}, false},
 		{"missing fallback without anchors", 1, nil, []core.EnvVar{ext}, nil, true},
+		{"external consumer across new override", 1, []core.EnvVar{host("custom")}, injected(core.EnvVar{Name: "EXT_DSN", Value: "postgres://$(BACKUP_SOURCE_DB_HOST_NAME)"}), nil, true},
+		{"external dependency across new override", 1, []core.EnvVar{expr}, injected(endpoint), nil, true},
 		{"ambiguous new gap", 1, []core.EnvVar{endpoint, expr, consumer}, []core.EnvVar{host("pg-replica"), endpoint, ext, consumer}, nil, true},
 		{"missing nonadjacent expression anchor", 1, []core.EnvVar{endpoint, tz, expr, consumer}, []core.EnvVar{host("pg"), tokyo, host("old"), consumer}, nil, true},
 		{"existing gap amid extra same-name entries", 1, []core.EnvVar{tz}, []core.EnvVar{dup, host("pg"), tokyo}, []core.EnvVar{dup, host("pg"), tokyo}, false},
@@ -259,7 +274,7 @@ func TestBackupSourceOwnsOnlyHostEntries(t *testing.T) {
 			for pass := 1; pass <= 2; pass++ {
 				before := e.resourcesStates.BackUp.DeployedCronJob
 				err := e.EnforceSpec()
-				if (err != nil) != tc.conflict {
+				if (err != nil) != tc.conflict || (err != nil && !strings.Contains(err.Error(), "host placement conflict")) {
 					t.Fatalf("unexpected reconcile result: %v", err)
 				}
 				after := &batch.CronJob{}
