@@ -170,13 +170,44 @@ func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
 			break
 		}
 	}
+	// Install explicitly configured task volumes only when their names are
+	// unoccupied. Existing same-name volumes may be user/API-owned and are not
+	// safe to overwrite based on name alone.
+	podSpec := &current.Spec.JobTemplate.Spec.Template.Spec
+	desiredPodSpec := &desired.Spec.JobTemplate.Spec.Template.Spec
+	for i := range desiredPodSpec.Volumes {
+		wanted := &desiredPodSpec.Volumes[i]
+		if wanted.Name == cronTaskScriptVolume && desiredScriptVolume != nil {
+			continue
+		}
+		found := false
+		for j := range podSpec.Volumes {
+			if podSpec.Volumes[j].Name == wanted.Name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			podSpec.Volumes = append(podSpec.Volumes, *wanted.DeepCopy())
+			changed = true
+		}
+	}
 	if desiredScriptVolume != nil {
-		for i := range current.Spec.JobTemplate.Spec.Template.Spec.Volumes {
-			volume := &current.Spec.JobTemplate.Spec.Template.Spec.Volumes[i]
-			if volume.Name == cronTaskScriptVolume && volume.ConfigMap != nil && volume.ConfigMap.Name != desiredScriptVolume.ConfigMap.Name {
+		found := false
+		for i := range podSpec.Volumes {
+			volume := &podSpec.Volumes[i]
+			if volume.Name != cronTaskScriptVolume {
+				continue
+			}
+			found = true
+			if volume.ConfigMap != nil && volume.ConfigMap.Name != desiredScriptVolume.ConfigMap.Name {
 				volume.ConfigMap.Name = desiredScriptVolume.ConfigMap.Name
 				changed = true
 			}
+		}
+		if !found {
+			podSpec.Volumes = append(podSpec.Volumes, *desiredScriptVolume.DeepCopy())
+			changed = true
 		}
 		for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Containers {
 			container := &desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
@@ -191,18 +222,65 @@ func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
 			}
 		}
 		if desiredScriptMount != nil {
-			for i := range current.Spec.JobTemplate.Spec.Template.Spec.Containers {
-				container := &current.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
+			for i := range podSpec.Containers {
+				container := &podSpec.Containers[i]
 				if container.Name != cronTaskContainerName {
 					continue
 				}
+				mountFound := false
 				for j := range container.VolumeMounts {
 					mount := &container.VolumeMounts[j]
-					if mount.Name == cronTaskScriptVolume && (mount.MountPath != desiredScriptMount.MountPath || mount.SubPath != desiredScriptMount.SubPath) {
-						mount.MountPath = desiredScriptMount.MountPath
+					if mount.MountPath != desiredScriptMount.MountPath {
+						continue
+					}
+					mountFound = true
+					if mount.Name == cronTaskScriptVolume && mount.SubPath != desiredScriptMount.SubPath {
 						mount.SubPath = desiredScriptMount.SubPath
 						changed = true
 					}
+				}
+				if !mountFound {
+					collision := false
+					for j := range container.VolumeMounts {
+						if container.VolumeMounts[j].Name == desiredScriptMount.Name || container.VolumeMounts[j].MountPath == desiredScriptMount.MountPath {
+							collision = true
+							break
+						}
+					}
+					if !collision {
+						container.VolumeMounts = append(container.VolumeMounts, *desiredScriptMount.DeepCopy())
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	// Install explicit mounts only when both the path and name are free. Same
+	// volume names at different paths are valid and remain untouched.
+	for i := range desiredPodSpec.Containers {
+		wantedContainer := &desiredPodSpec.Containers[i]
+		if wantedContainer.Name != cronTaskContainerName {
+			continue
+		}
+		for j := range wantedContainer.VolumeMounts {
+			wanted := &wantedContainer.VolumeMounts[j]
+			if wanted.Name == cronTaskScriptVolume && desiredScriptMount != nil {
+				continue
+			}
+			for k := range podSpec.Containers {
+				container := &podSpec.Containers[k]
+				if container.Name != cronTaskContainerName {
+					continue
+				}
+				foundName, foundPath := false, false
+				for m := range container.VolumeMounts {
+					mount := &container.VolumeMounts[m]
+					foundName = foundName || mount.Name == wanted.Name
+					foundPath = foundPath || mount.MountPath == wanted.MountPath
+				}
+				if !foundName && !foundPath {
+					container.VolumeMounts = append(container.VolumeMounts, *wanted.DeepCopy())
+					changed = true
 				}
 			}
 		}
