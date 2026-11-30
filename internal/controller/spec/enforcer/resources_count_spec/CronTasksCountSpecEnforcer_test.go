@@ -351,6 +351,102 @@ func TestCronTasksEnforcerDoesNotClobberConcurrentUnrelatedData(t *testing.T) {
 	}
 }
 
+func TestCronTasksEnforcerRestoresOmittedOverridesAndTracksScriptChanges(t *testing.T) {
+	for _, tc := range []string{"time-zone", "policy-history", "script"} {
+		t.Run(tc, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := batch.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			task := postgresV1.KubegresCronTask{Name: "analyse", Schedule: "15 2 * * *", Image: "postgres:16"}
+			zone, limit := "America/New_York", int32(7)
+			switch tc {
+			case "time-zone":
+				task.TimeZone = &zone
+			case "policy-history":
+				task.ConcurrencyPolicy = "Forbid"
+				task.SuccessfulJobsHistoryLimit = &limit
+				task.FailedJobsHistoryLimit = &limit
+			case "script":
+				task.Script = &postgresV1.KubegresCronTaskScript{ConfigMapName: "old-scripts", Key: "old.sh", MountPath: "/scripts/run.sh"}
+			}
+			postgres := &postgresV1.Kubegres{ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")}, Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{task}}}
+			enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
+			writes := 0
+			c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Update: func(cx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+				writes++
+				return c.Update(cx, o, opts...)
+			}}).Build()
+			enforcer.kubegresContext.Client = c
+			if err := enforcer.EnforceSpec(); err != nil {
+				t.Fatal(err)
+			}
+			changed := &postgres.Spec.CronTasks[0]
+			switch tc {
+			case "time-zone":
+				changed.TimeZone = nil
+			case "policy-history":
+				changed.ConcurrencyPolicy = ""
+				changed.SuccessfulJobsHistoryLimit = nil
+				changed.FailedJobsHistoryLimit = nil
+			case "script":
+				changed.Script = &postgresV1.KubegresCronTaskScript{ConfigMapName: "new-scripts", Key: "new.sh", MountPath: "/scripts/run.sh"}
+			}
+			for i := 0; i < 2; i++ {
+				if err := enforcer.EnforceSpec(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := &batch.CronJob{}
+			if err := c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "database-task-analyse"}, got); err != nil {
+				t.Fatal(err)
+			}
+			switch tc {
+			case "time-zone":
+				if got.Spec.TimeZone != nil {
+					t.Fatalf("removed time zone still in force: %s (writes=%d)", *got.Spec.TimeZone, writes)
+				}
+			case "policy-history":
+				if got.Spec.ConcurrencyPolicy == batch.ForbidConcurrent || got.Spec.SuccessfulJobsHistoryLimit != nil && *got.Spec.SuccessfulJobsHistoryLimit == limit || got.Spec.FailedJobsHistoryLimit != nil && *got.Spec.FailedJobsHistoryLimit == limit {
+					t.Fatalf("removed policy/history overrides still in force (writes=%d)", writes)
+				}
+			case "script":
+				pod := got.Spec.JobTemplate.Spec.Template.Spec
+				if pod.Volumes[0].ConfigMap.Name != "new-scripts" || pod.Containers[0].VolumeMounts[0].SubPath != "new.sh" {
+					t.Fatalf("stale script: %s/%s (writes=%d)", pod.Volumes[0].ConfigMap.Name, pod.Containers[0].VolumeMounts[0].SubPath, writes)
+				}
+			}
+		})
+	}
+}
+
+func TestCronTasksEnforcerTreatsNilAndEmptyCommandArgsAsEqual(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := batch.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	task := postgresV1.KubegresCronTask{Name: "analyse", Schedule: "15 2 * * *", Image: "postgres:16", Command: []string{}, Args: []string{}}
+	postgres := &postgresV1.Kubegres{ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")}, Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{task}}}
+	enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
+	writes := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Update: func(cx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+		writes++
+		return c.Update(cx, o, opts...)
+	}}).Build()
+	enforcer.kubegresContext.Client = c
+	if err := enforcer.EnforceSpec(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := enforcer.EnforceSpec(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes != 0 {
+		t.Fatalf("nil and empty command/args caused %d updates", writes)
+	}
+}
+
 func TestCronTaskNameIsDeterministicAndBounded(t *testing.T) {
 	name := cronTaskName("a-very-long-kubegres-name-that-cannot-fit-with-a-task", "a-very-long-task-name-that-cannot-fit")
 	if len(name) > 63 || name != cronTaskName("a-very-long-kubegres-name-that-cannot-fit-with-a-task", "a-very-long-task-name-that-cannot-fit") {

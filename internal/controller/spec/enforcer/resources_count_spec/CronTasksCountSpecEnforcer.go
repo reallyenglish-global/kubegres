@@ -3,7 +3,7 @@ package resources_count_spec
 import (
 	"crypto/sha256"
 	"fmt"
-	"reflect"
+	"slices"
 
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
@@ -99,20 +99,41 @@ func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
 		}
 	}
 	set(&current.Spec.Schedule, desired.Spec.Schedule)
-	if desired.Spec.ConcurrencyPolicy != "" && current.Spec.ConcurrencyPolicy != desired.Spec.ConcurrencyPolicy {
-		current.Spec.ConcurrencyPolicy = desired.Spec.ConcurrencyPolicy
+	if desired.Spec.ConcurrencyPolicy != "" {
+		setPolicy := batch.ConcurrencyPolicy(desired.Spec.ConcurrencyPolicy)
+		if current.Spec.ConcurrencyPolicy != setPolicy {
+			current.Spec.ConcurrencyPolicy = setPolicy
+			changed = true
+		}
+	} else if current.Spec.ConcurrencyPolicy != "" && current.Spec.ConcurrencyPolicy != batch.AllowConcurrent {
+		current.Spec.ConcurrencyPolicy = batch.AllowConcurrent
 		changed = true
 	}
-	if desired.Spec.SuccessfulJobsHistoryLimit != nil && (current.Spec.SuccessfulJobsHistoryLimit == nil || *current.Spec.SuccessfulJobsHistoryLimit != *desired.Spec.SuccessfulJobsHistoryLimit) {
-		current.Spec.SuccessfulJobsHistoryLimit = desired.Spec.SuccessfulJobsHistoryLimit
+	if desired.Spec.SuccessfulJobsHistoryLimit != nil {
+		if current.Spec.SuccessfulJobsHistoryLimit == nil || *current.Spec.SuccessfulJobsHistoryLimit != *desired.Spec.SuccessfulJobsHistoryLimit {
+			current.Spec.SuccessfulJobsHistoryLimit = desired.Spec.SuccessfulJobsHistoryLimit
+			changed = true
+		}
+	} else if current.Spec.SuccessfulJobsHistoryLimit != nil && *current.Spec.SuccessfulJobsHistoryLimit != 3 {
+		current.Spec.SuccessfulJobsHistoryLimit = nil
 		changed = true
 	}
-	if desired.Spec.FailedJobsHistoryLimit != nil && (current.Spec.FailedJobsHistoryLimit == nil || *current.Spec.FailedJobsHistoryLimit != *desired.Spec.FailedJobsHistoryLimit) {
-		current.Spec.FailedJobsHistoryLimit = desired.Spec.FailedJobsHistoryLimit
+	if desired.Spec.FailedJobsHistoryLimit != nil {
+		if current.Spec.FailedJobsHistoryLimit == nil || *current.Spec.FailedJobsHistoryLimit != *desired.Spec.FailedJobsHistoryLimit {
+			current.Spec.FailedJobsHistoryLimit = desired.Spec.FailedJobsHistoryLimit
+			changed = true
+		}
+	} else if current.Spec.FailedJobsHistoryLimit != nil && *current.Spec.FailedJobsHistoryLimit != 1 {
+		current.Spec.FailedJobsHistoryLimit = nil
 		changed = true
 	}
-	if desired.Spec.TimeZone != nil && (current.Spec.TimeZone == nil || *current.Spec.TimeZone != *desired.Spec.TimeZone) {
-		current.Spec.TimeZone = desired.Spec.TimeZone
+	if desired.Spec.TimeZone != nil {
+		if current.Spec.TimeZone == nil || *current.Spec.TimeZone != *desired.Spec.TimeZone {
+			current.Spec.TimeZone = desired.Spec.TimeZone
+			changed = true
+		}
+	} else if current.Spec.TimeZone != nil {
+		current.Spec.TimeZone = nil
 		changed = true
 	}
 	var desiredContainer *core.Container
@@ -131,13 +152,59 @@ func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
 			container.Image = desiredContainer.Image
 			changed = true
 		}
-		if !reflect.DeepEqual(container.Command, desiredContainer.Command) {
+		if !slices.Equal(container.Command, desiredContainer.Command) {
 			container.Command = append([]string(nil), desiredContainer.Command...)
 			changed = true
 		}
-		if !reflect.DeepEqual(container.Args, desiredContainer.Args) {
+		if !slices.Equal(container.Args, desiredContainer.Args) {
 			container.Args = append([]string(nil), desiredContainer.Args...)
 			changed = true
+		}
+	}
+	var desiredScriptVolume *core.Volume
+	var desiredScriptMount *core.VolumeMount
+	for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Volumes {
+		volume := &desired.Spec.JobTemplate.Spec.Template.Spec.Volumes[i]
+		if volume.Name == cronTaskScriptVolume && volume.ConfigMap != nil {
+			desiredScriptVolume = volume
+			break
+		}
+	}
+	if desiredScriptVolume != nil {
+		for i := range current.Spec.JobTemplate.Spec.Template.Spec.Volumes {
+			volume := &current.Spec.JobTemplate.Spec.Template.Spec.Volumes[i]
+			if volume.Name == cronTaskScriptVolume && volume.ConfigMap != nil && volume.ConfigMap.Name != desiredScriptVolume.ConfigMap.Name {
+				volume.ConfigMap.Name = desiredScriptVolume.ConfigMap.Name
+				changed = true
+			}
+		}
+		for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Containers {
+			container := &desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
+			if container.Name == cronTaskContainerName {
+				for j := range container.VolumeMounts {
+					if container.VolumeMounts[j].Name == cronTaskScriptVolume {
+						desiredScriptMount = &container.VolumeMounts[j]
+						break
+					}
+				}
+				break
+			}
+		}
+		if desiredScriptMount != nil {
+			for i := range current.Spec.JobTemplate.Spec.Template.Spec.Containers {
+				container := &current.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
+				if container.Name != cronTaskContainerName {
+					continue
+				}
+				for j := range container.VolumeMounts {
+					mount := &container.VolumeMounts[j]
+					if mount.Name == cronTaskScriptVolume && (mount.MountPath != desiredScriptMount.MountPath || mount.SubPath != desiredScriptMount.SubPath) {
+						mount.MountPath = desiredScriptMount.MountPath
+						mount.SubPath = desiredScriptMount.SubPath
+						changed = true
+					}
+				}
+			}
 		}
 	}
 	return changed
