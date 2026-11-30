@@ -210,6 +210,147 @@ func TestCronTasksEnforcerScopesListingToOwningKubegres(t *testing.T) {
 	}
 }
 
+func TestCronTasksEnforcerSkipsStableDefaultedCronJobWrites(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := batch.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	postgres := &postgresV1.Kubegres{
+		ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")},
+		Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{{
+			Name: "analyse", Schedule: "15 2 * * *", Image: "postgres:16",
+		}}},
+	}
+	enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
+	seed := enforcer.newCronJob(postgres.Spec.CronTasks[0])
+	seed.ResourceVersion = "7"
+	seed.Labels["unrelated-label"] = "keep"
+	seed.Annotations = map[string]string{"unrelated-annotation": "keep"}
+	seed.Status.Active = []core.ObjectReference{{Name: "active-job"}}
+	seed.Spec.ConcurrencyPolicy = batch.AllowConcurrent
+	seed.Spec.JobTemplate.Spec.Template.Spec.DNSPolicy = core.DNSClusterFirst
+	updates := 0
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	enforcer.kubegresContext.Client = kubeClient
+	if err := enforcer.EnforceSpec(); err != nil {
+		t.Fatal(err)
+	}
+	if updates != 0 {
+		t.Fatalf("expected no update for stable defaulted CronJob, got %d", updates)
+	}
+	got := &batch.CronJob{}
+	if err := kubeClient.Get(context.Background(), client.ObjectKeyFromObject(seed), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Labels["unrelated-label"] != "keep" || got.Annotations["unrelated-annotation"] != "keep" || len(got.Status.Active) != 1 || got.Status.Active[0].Name != "active-job" {
+		t.Fatalf("unrelated metadata or status was not preserved: %#v", got)
+	}
+}
+
+func TestCronTasksEnforcerUpdatesOwnedDriftOnceAndPreservesUnownedFields(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := batch.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	postgres := &postgresV1.Kubegres{
+		ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")},
+		Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{{
+			Name: "analyse", Schedule: "15 2 * * *", Image: "postgres:16",
+		}}},
+	}
+	enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
+	seed := enforcer.newCronJob(postgres.Spec.CronTasks[0])
+	seed.Spec.Schedule = "0 0 * * *"
+	seed.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "old-image"
+	seed.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command = []string{"stale-command"}
+	seed.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Args = []string{"stale-arg"}
+	seed.Spec.JobTemplate.Spec.Template.Spec.Containers = append(seed.Spec.JobTemplate.Spec.Template.Spec.Containers, core.Container{Name: "sidecar", Image: "keep"})
+	seed.Spec.JobTemplate.Spec.Template.Spec.DNSPolicy = core.DNSClusterFirst
+	seed.Labels["unrelated-label"] = "keep"
+	seed.Annotations = map[string]string{"legacy": "keep"}
+	updates := 0
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	enforcer.kubegresContext.Client = kubeClient
+	if err := enforcer.EnforceSpec(); err != nil {
+		t.Fatal(err)
+	}
+	if updates != 1 {
+		t.Fatalf("expected one update for owned drift, got %d", updates)
+	}
+	got := &batch.CronJob{}
+	key := client.ObjectKeyFromObject(seed)
+	if err := kubeClient.Get(context.Background(), key, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.Schedule != "15 2 * * *" || got.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image != "postgres:16" || len(got.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command) != 0 || len(got.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Args) != 0 {
+		t.Fatalf("owned fields did not converge or obsolete owned command/args remained: %#v", got.Spec)
+	}
+	if len(got.Spec.JobTemplate.Spec.Template.Spec.Containers) != 2 || got.Spec.JobTemplate.Spec.Template.Spec.Containers[1].Name != "sidecar" || got.Spec.JobTemplate.Spec.Template.Spec.DNSPolicy != core.DNSClusterFirst || got.Labels["unrelated-label"] != "keep" || got.Annotations["legacy"] != "keep" {
+		t.Fatalf("unowned fields were not preserved: %#v", got)
+	}
+	if err := enforcer.EnforceSpec(); err != nil {
+		t.Fatal(err)
+	}
+	if updates != 1 {
+		t.Fatalf("expected no write after convergence, got %d updates", updates)
+	}
+}
+
+func TestCronTasksEnforcerDoesNotClobberConcurrentUnrelatedData(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := batch.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	postgres := &postgresV1.Kubegres{
+		ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")},
+		Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{{
+			Name: "analyse", Schedule: "15 2 * * *", Image: "postgres:16",
+		}}},
+	}
+	enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
+	seed := enforcer.newCronJob(postgres.Spec.CronTasks[0])
+	seed.Spec.Schedule = "0 0 * * *"
+	seed.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "old-image"
+	conflicted := false
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if !conflicted {
+				conflicted = true
+				concurrent := &batch.CronJob{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(seed), concurrent); err != nil {
+					return err
+				}
+				concurrent.Annotations = map[string]string{"concurrent": "keep"}
+				if err := c.Update(ctx, concurrent); err != nil {
+					return err
+				}
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	enforcer.kubegresContext.Client = kubeClient
+	if err := enforcer.EnforceSpec(); err == nil {
+		t.Fatal("expected optimistic concurrency conflict")
+	}
+	got := &batch.CronJob{}
+	if err := kubeClient.Get(context.Background(), client.ObjectKeyFromObject(seed), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations["concurrent"] != "keep" || got.Spec.Schedule != "0 0 * * *" {
+		t.Fatalf("stale reconcile clobbered concurrent state: annotations=%v schedule=%q", got.Annotations, got.Spec.Schedule)
+	}
+}
+
 func TestCronTaskNameIsDeterministicAndBounded(t *testing.T) {
 	name := cronTaskName("a-very-long-kubegres-name-that-cannot-fit-with-a-task", "a-very-long-task-name-that-cannot-fit")
 	if len(name) > 63 || name != cronTaskName("a-very-long-kubegres-name-that-cannot-fit-with-a-task", "a-very-long-task-name-that-cannot-fit") {

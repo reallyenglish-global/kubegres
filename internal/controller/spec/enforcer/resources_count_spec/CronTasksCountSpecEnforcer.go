@@ -3,6 +3,7 @@ package resources_count_spec
 import (
 	"crypto/sha256"
 	"fmt"
+	"reflect"
 
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
@@ -80,8 +81,66 @@ func (r *CronTasksCountSpecEnforcer) reconcileTask(task postgresV1.KubegresCronT
 	if !r.isManagedCronTask(current) {
 		return fmt.Errorf("CronJob %q already exists but is not managed by this Kubegres cron task", current.Name)
 	}
-	desired.ResourceVersion = current.ResourceVersion
-	return r.kubegresContext.Client.Update(r.kubegresContext.Ctx, desired)
+	if !reconcileOwnedCronTaskFields(current, desired) {
+		return nil
+	}
+	return r.kubegresContext.Client.Update(r.kubegresContext.Ctx, current)
+}
+
+// reconcileOwnedCronTaskFields copies only fields whose ownership is explicit
+// in the cron-task configuration. The live object is the update payload, so
+// defaults and unrelated controller/user changes survive optimistic updates.
+func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
+	changed := false
+	set := func(dst *string, src string) {
+		if *dst != src {
+			*dst = src
+			changed = true
+		}
+	}
+	set(&current.Spec.Schedule, desired.Spec.Schedule)
+	if desired.Spec.ConcurrencyPolicy != "" && current.Spec.ConcurrencyPolicy != desired.Spec.ConcurrencyPolicy {
+		current.Spec.ConcurrencyPolicy = desired.Spec.ConcurrencyPolicy
+		changed = true
+	}
+	if desired.Spec.SuccessfulJobsHistoryLimit != nil && (current.Spec.SuccessfulJobsHistoryLimit == nil || *current.Spec.SuccessfulJobsHistoryLimit != *desired.Spec.SuccessfulJobsHistoryLimit) {
+		current.Spec.SuccessfulJobsHistoryLimit = desired.Spec.SuccessfulJobsHistoryLimit
+		changed = true
+	}
+	if desired.Spec.FailedJobsHistoryLimit != nil && (current.Spec.FailedJobsHistoryLimit == nil || *current.Spec.FailedJobsHistoryLimit != *desired.Spec.FailedJobsHistoryLimit) {
+		current.Spec.FailedJobsHistoryLimit = desired.Spec.FailedJobsHistoryLimit
+		changed = true
+	}
+	if desired.Spec.TimeZone != nil && (current.Spec.TimeZone == nil || *current.Spec.TimeZone != *desired.Spec.TimeZone) {
+		current.Spec.TimeZone = desired.Spec.TimeZone
+		changed = true
+	}
+	var desiredContainer *core.Container
+	for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Containers {
+		if desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i].Name == cronTaskContainerName {
+			desiredContainer = &desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
+			break
+		}
+	}
+	for i := range current.Spec.JobTemplate.Spec.Template.Spec.Containers {
+		container := &current.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
+		if container.Name != cronTaskContainerName || desiredContainer == nil {
+			continue
+		}
+		if container.Image != desiredContainer.Image {
+			container.Image = desiredContainer.Image
+			changed = true
+		}
+		if !reflect.DeepEqual(container.Command, desiredContainer.Command) {
+			container.Command = append([]string(nil), desiredContainer.Command...)
+			changed = true
+		}
+		if !reflect.DeepEqual(container.Args, desiredContainer.Args) {
+			container.Args = append([]string(nil), desiredContainer.Args...)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (r *CronTasksCountSpecEnforcer) newCronJob(task postgresV1.KubegresCronTask) *batch.CronJob {
