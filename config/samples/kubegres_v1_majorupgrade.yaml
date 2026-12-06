@@ -2,19 +2,20 @@ apiVersion: kubegres.reactive-tech.io/v1
 kind: MajorUpgrade
 metadata:
   name: app-postgres-15-to-16
+  # Intentionally no approve-preflight annotation. Review the stored plan and
+  # bind approval to its UID/generation; see docs/postgres-major-upgrades.md.
 spec:
   sourceKubegres: app
+  # Set sourceUID and targetUID to the UIDs of the existing Kubegres objects.
+  targetKubegres: app-green
   sourceImage: postgres:15.8
   targetImage: postgres:16.4
   strategy: logical-replication
-  # These hooks are intentionally deployment-owned. Kubegres records and gates
-  # the workflow; it does not guess credentials, DDL, or application cutover.
+  # Use a reviewed digest and an explicit command. The example is not runnable.
   preflight:
-    image: ghcr.io/example/postgres-upgrade-tools:1
-    script:
-      configMapName: postgres-upgrade-scripts
-      key: preflight.sh
-      mountPath: /scripts/preflight.sh
+    image: ghcr.io/example/postgres-upgrade-tools@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    command: ["/usr/local/bin/preflight"]
+  # Remaining hooks describe the planned workflow but never run in this release.
   bootstrap:
     image: ghcr.io/example/postgres-upgrade-tools:1
     script:

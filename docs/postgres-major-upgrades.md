@@ -1,44 +1,91 @@
-# PostgreSQL major upgrade contract
+# PostgreSQL major upgrades: preflight only
 
-Kubegres does not treat a major-version image edit as a StatefulSet rollout. A
-major upgrade requires a separate `MajorUpgrade` object, an isolated destination,
-and an explicit migration procedure. This prevents an incompatible PostgreSQL
-binary from being started against source PVCs.
+A major-version image edit is not a Kubegres StatefulSet rollout. The separate
+`MajorUpgrade` API describes a future workflow, but the optional controller
+only runs `preflight`. It never runs `bootstrap`, `copy`, `validate`, `cutover`,
+or `cleanup`, even when preflight succeeds. It does not change database
+workloads, storage, routing, credentials, or network policy.
 
-## Core/operator responsibility
+## Enablement and trust boundary
 
-The `MajorUpgrade` API provides the stable, resumable phase contract for a
-workflow runner to record which hook is current:
+The controller is off by default. Enable it only in **one trusted namespace**
+with a reviewed admission policy and Kubernetes 1.34 or newer (stable Job
+Pod replacement policy). The normal Kubegres controller and its
+permissions are unchanged. Use an operator image containing this controller
+and install the updated `MajorUpgrade` CRD first (Helm does not upgrade CRDs).
 
-1. `preflight` — compatibility, permissions, extensions, and backup checks;
-2. `bootstrap` — create the target cluster/storage without touching source PVCs;
-3. `copy` — logical replication or dump/restore, selected by `strategy`;
-4. `validate` — lag, schema/data checks, sequences, and application smoke tests;
-5. `cutover` — application-coordinated write freeze, fencing, and endpoint switch;
-6. optional `cleanup` — source retirement after an explicit retention decision.
+- Helm: keep `leaderElection.enabled=true` and set `majorUpgrade.enabled=true`
+  and `majorUpgrade.namespace=<existing trusted namespace>`. The chart grants
+  the manager only plan reads/watch, plan status updates, and Job get/create in
+  that namespace. It creates a separate, unbound preflight service account.
+- Plain manifest/Kustomize: the default `kubegres.yaml` stays off and does not
+  grant these permissions. Use the optional `config/majorupgrade/rbac.yaml`
+  (replace the example `upgrade-ops` namespace consistently, and adjust the
+  manager service-account subject if the default install names differ). Add
+  `--enable-major-upgrade` and `--major-upgrade-namespace=<trusted namespace>`
+  to the manager args, retaining `--leader-elect`. Run one logical manager
+  with a shared leader-election lock; do not enable overlapping installations.
 
-The operator must not infer credentials, invent SQL, mutate source storage, or
-promise zero downtime. The source remains authoritative until the owner’s
-cutover hook has verified the destination. Rollback after divergent writes is a
-manual decision.
+A preflight is **custom code**, not a sandbox or an authorization mechanism.
+The approval annotation is a revision binding, not proof of who approved it.
+Use RBAC and admission to restrict plan creation, updates, and approval to
+trusted operators; restrict `/status` writes to this controller. Protect the
+job/service-account identities and Job/Pod status from other writers. Admission
+should enforce sanctioned image digests and restricted pod security, and
+prevent injection of sidecars, identity/credential mounts, or other privileges
+at both Job and Pod admission. Do not bind permissions or attach registry
+credentials to `kubegres-major-upgrade-preflight`. Enforce the deployment's
+network/egress policy and resource quotas externally. Do not enable this in
+an untrusted or shared-writer namespace. The controller does not install these
+policies or qualify custom commands as read-only.
 
-## User-controlled hooks
+## Prepare and approve one preflight
 
-Each required hook supplies an image and either a command/args pair or a
-ConfigMap-backed script. The hook image and script are intentionally outside the
-Kubegres controller so deployments can choose their logical-replication tool,
-`pg_dump`/`pg_restore` workflow, secrets, network policy, validation depth, and
-application cutover mechanism. Keep secrets in Kubernetes Secrets or an external
-secret provider rather than in the `MajorUpgrade` object.
+1. Provide distinct existing `Kubegres` objects in the plan namespace. Set
+   `sourceKubegres`, `sourceUID`, `targetKubegres`, and `targetUID` to their
+   names and `metadata.uid` values. Match their declared `spec.image` strings
+   exactly in `sourceImage` and `targetImage`. The Go planner requires numeric
+   tags and the leading numeric component of the target tag to be greater.
+   These are Kubernetes object and declared-image checks, **not** proof of
+   running PostgreSQL versions, primary identity, storage isolation, backup
+   recoverability, capacity, target readiness, or application traffic.
+2. Supply a reviewed SHA-256 digest-pinned `preflight.image` and explicit
+   `preflight.command` with optional `args`. The command must work as
+   UID/GID 65532 with a read-only root filesystem. No host devices, volume mounts,
+   source/destination environment, service-account token, or database access
+   are provided by the controller. ConfigMap-backed preflight scripts are
+   not run by this foundation; package reviewed code in the pinned image.
+   Do not put credentials in a plan. Existing future-hook fields remain
+   required by the API and are validated as plan descriptions, never executed.
+3. After creating the plan and reviewing the stored spec, set the annotation
+   `kubegres.reactive-tech.io/approve-preflight` to the exact
+   `<metadata.uid>/<metadata.generation>` of that plan. An annotation-only
+   update does not change its generation. Old plans and plans missing current
+   approval do not dispatch; the sample is deliberately inert.
 
-The API rejects floating or digest-only image references and requires the source
-and target tags to have different numeric PostgreSQL major versions. Changing
-`Kubegres.spec.image` remains the existing same-major/minor upgrade path and is
-not a major-upgrade shortcut.
+## Outcomes and recovery
 
-Apply the sample after replacing its example image and script references:
+Inspect `.status.conditions[type=Preflight]` and its `observedGeneration`.
+`JobCompleted` means only that Kubernetes reported this Job complete, not
+that migration is safe. There are no further automated phases. The Job has a
+five-minute active deadline, one completion, and no configured retries or TTL.
+Kubernetes Jobs do not guarantee exactly-once Pod execution; preflight code
+must be safe if interrupted or invoked more than once.
 
-```sh
-kubectl apply -f config/samples/kubegres_v1_majorupgrade.yaml
-kubectl get pgmajor app-postgres-15-to-16 -o yaml
-```
+The first dispatch durably claims the plan UID before attempting to create the
+Job. An existing Job is observed by exact name, controlling owner, generation,
+dispatch ID, and (once recorded) Job UID. Missing, mismatched, failed, and
+ambiguous Jobs stop the plan rather than authorize replay. A crash before
+create can consume the attempt with no Job; a late create may still appear
+after an inconclusive response. Edits after a claim never authorize another
+Job, and removing approval or disabling the controller does not stop a Job
+already submitted. There is no atomic transaction spanning the approval,
+source/target reads, and Job create. Do not edit or replace approved objects
+around launch. Deleting the plan can garbage-collect the Job; it does not
+undo command effects. Preserve evidence and investigate before creating and
+explicitly approving a fresh plan with a new UID.
+
+Future work includes compatibility checks against PostgreSQL, safe hook
+inputs, exclusivity/fencing for migration, bootstrap/data copy, validation,
+cutover approval, and cleanup. No production upgrade is supported by this
+foundation.

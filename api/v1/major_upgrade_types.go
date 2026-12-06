@@ -44,6 +44,12 @@ type MajorUpgradeSpec struct {
 	//+kubebuilder:validation:Required
 	//+kubebuilder:validation:MinLength=1
 	SourceKubegres string `json:"sourceKubegres"`
+	// SourceUID pins the source object for controller-run preflight.
+	SourceUID string `json:"sourceUID,omitempty"`
+	// TargetKubegres names the existing destination in the plan namespace.
+	TargetKubegres string `json:"targetKubegres,omitempty"`
+	// TargetUID pins the destination object for controller-run preflight.
+	TargetUID string `json:"targetUID,omitempty"`
 	//+kubebuilder:validation:Required
 	//+kubebuilder:validation:MinLength=1
 	SourceImage string `json:"sourceImage"`
@@ -60,23 +66,37 @@ type MajorUpgradeSpec struct {
 	//+kubebuilder:validation:Required
 	Bootstrap MajorUpgradeHook `json:"bootstrap"`
 	//+kubebuilder:validation:Required
-	Copy      MajorUpgradeHook `json:"copy"`
+	Copy MajorUpgradeHook `json:"copy"`
 	//+kubebuilder:validation:Required
-	Validate  MajorUpgradeHook `json:"validate"`
+	Validate MajorUpgradeHook `json:"validate"`
 	//+kubebuilder:validation:Required
-	Cutover   MajorUpgradeHook `json:"cutover"`
-	Cleanup   *MajorUpgradeHook `json:"cleanup,omitempty"`
+	Cutover MajorUpgradeHook  `json:"cutover"`
+	Cleanup *MajorUpgradeHook `json:"cleanup,omitempty"`
+}
+
+// MajorUpgradePreflightRun is a write-ahead dispatch claim. Once recorded,
+// this plan UID has spent its only create attempt, even if no Job is observed.
+// +kubebuilder:validation:XValidation:rule="self.generation == oldSelf.generation && self.dispatchID == oldSelf.dispatchID",message="preflight dispatch identity is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.jobUID) || (has(self.jobUID) && self.jobUID == oldSelf.jobUID)",message="observed preflight Job UID is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.finished) || !oldSelf.finished || (has(self.finished) && self.finished)",message="finished preflight cannot be reopened"
+type MajorUpgradePreflightRun struct {
+	Generation int64  `json:"generation"`
+	DispatchID string `json:"dispatchID"`
+	JobUID     string `json:"jobUID,omitempty"`
+	Finished   bool   `json:"finished,omitempty"`
 }
 
 type MajorUpgradeStatus struct {
-	Phase             MajorUpgradePhase `json:"phase,omitempty"`
-	CurrentHook       string            `json:"currentHook,omitempty"`
-	ObservedGeneration int64            `json:"observedGeneration,omitempty"`
-	Conditions        []metav1.Condition `json:"conditions,omitempty"`
+	Phase              MajorUpgradePhase         `json:"phase,omitempty"`
+	CurrentHook        string                    `json:"currentHook,omitempty"`
+	ObservedGeneration int64                     `json:"observedGeneration,omitempty"`
+	Conditions         []metav1.Condition        `json:"conditions,omitempty"`
+	PreflightRun       *MajorUpgradePreflightRun `json:"preflightRun,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.preflightRun) || (has(self.status) && has(self.status.preflightRun))",message="preflight dispatch claim cannot be cleared"
 // +kubebuilder:resource:shortName=pgmajor
 // +kubebuilder:printcolumn:name="Source",type="string",JSONPath=".spec.sourceKubegres"
 // +kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetImage"
@@ -85,15 +105,15 @@ type MajorUpgradeStatus struct {
 type MajorUpgrade struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	Spec   MajorUpgradeSpec   `json:"spec"`
-	Status MajorUpgradeStatus `json:"status,omitempty"`
+	Spec              MajorUpgradeSpec   `json:"spec"`
+	Status            MajorUpgradeStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 type MajorUpgradeList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items []MajorUpgrade `json:"items"`
+	Items           []MajorUpgrade `json:"items"`
 }
 
 func init() { SchemeBuilder.Register(&MajorUpgrade{}, &MajorUpgradeList{}) }

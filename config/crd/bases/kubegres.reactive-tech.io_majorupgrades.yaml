@@ -286,6 +286,9 @@ spec:
               sourceKubegres:
                 minLength: 1
                 type: string
+              sourceUID:
+                description: SourceUID pins the source object for controller-run preflight.
+                type: string
               strategy:
                 description: MajorUpgradeStrategy selects the user-controlled data
                   migration mechanism.
@@ -295,6 +298,14 @@ spec:
                 type: string
               targetImage:
                 minLength: 1
+                type: string
+              targetKubegres:
+                description: TargetKubegres names the existing destination in the
+                  plan namespace.
+                type: string
+              targetUID:
+                description: TargetUID pins the destination object for controller-run
+                  preflight.
                 type: string
               validate:
                 description: |-
@@ -419,10 +430,42 @@ spec:
                 description: MajorUpgradePhase describes the controller-visible lifecycle
                   of a planned upgrade.
                 type: string
+              preflightRun:
+                description: |-
+                  MajorUpgradePreflightRun is a write-ahead dispatch claim. Once recorded,
+                  this plan UID has spent its only create attempt, even if no Job is observed.
+                properties:
+                  dispatchID:
+                    type: string
+                  finished:
+                    type: boolean
+                  generation:
+                    format: int64
+                    type: integer
+                  jobUID:
+                    type: string
+                required:
+                - dispatchID
+                - generation
+                type: object
+                x-kubernetes-validations:
+                - message: preflight dispatch identity is immutable
+                  rule: self.generation == oldSelf.generation && self.dispatchID ==
+                    oldSelf.dispatchID
+                - message: observed preflight Job UID is immutable
+                  rule: '!has(oldSelf.jobUID) || (has(self.jobUID) && self.jobUID
+                    == oldSelf.jobUID)'
+                - message: finished preflight cannot be reopened
+                  rule: '!has(oldSelf.finished) || !oldSelf.finished || (has(self.finished)
+                    && self.finished)'
             type: object
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: preflight dispatch claim cannot be cleared
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.preflightRun) || (has(self.status)
+            && has(self.status.preflightRun))'
     served: true
     storage: true
     subresources:

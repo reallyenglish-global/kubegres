@@ -18,6 +18,12 @@ resources:
 leaderElection:
   enabled: true
 
+# Enable only in a namespace with trusted plan/approval writers and admission
+# controls for preflight workloads. The namespace must exist before install.
+majorUpgrade:
+  enabled: false
+  namespace: ""
+
 metrics:
   enabled: true
   secure: true
