@@ -66,8 +66,14 @@ vet: ## Run go vet against code.
 test-bootstrap-native: ## Run opt-in disposable real PostgreSQL bootstrap regressions (non-root; PG_BINDIR selects tools).
 	python3 tests/bootstrap_native.py -v
 
+.PHONY: test-major-upgrade-dump-restore
+test-major-upgrade-dump-restore: ## Run opt-in PostgreSQL 17-to-18 dump/restore regression on an isolated Docker network.
+	bash tests/major_upgrade_dump_restore.sh
+
 .PHONY: test-fast
 test-fast: ## Fail fast on pure configuration, cleanup, compilation, and shard coverage.
+	bash -n examples/major-upgrade/dump-restore.sh
+	bash -n tests/major_upgrade_dump_restore.sh
 	go test ./api/... ./internal/controller/... ./internal/test/util/... -count=1 -timeout=2m
 	go vet ./...
 	mkdir -p artifacts/reports

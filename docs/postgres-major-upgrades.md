@@ -85,7 +85,13 @@ around launch. Deleting the plan can garbage-collect the Job; it does not
 undo command effects. Preserve evidence and investigate before creating and
 explicitly approving a fresh plan with a new UID.
 
-Future work includes compatibility checks against PostgreSQL, safe hook
+## Isolated dump/restore reference
+
+The [single-database dump/restore rehearsal](postgres-major-upgrade-dump-restore.md)
+can be run independently against disposable PostgreSQL primaries. It is **not**
+a `MajorUpgrade` hook, and it does not enable the controller's copy stage.
+
+Future controller work includes PostgreSQL compatibility checks, safe hook
 inputs, exclusivity/fencing for migration, bootstrap/data copy, validation,
 cutover approval, and cleanup. No production upgrade is supported by this
 foundation.
