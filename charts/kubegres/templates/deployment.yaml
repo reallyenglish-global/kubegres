@@ -29,6 +29,16 @@ spec:
         {{- if .Values.leaderElection.enabled }}
           - --leader-elect
         {{- end }}
+        {{- if .Values.majorUpgrade.enabled }}
+        {{- if not .Values.leaderElection.enabled }}
+        {{- fail "majorUpgrade.enabled requires leaderElection.enabled" }}
+        {{- end }}
+        {{- if not (semverCompare ">=1.34.0-0" .Capabilities.KubeVersion.Version) }}
+        {{- fail "majorUpgrade.enabled requires Kubernetes 1.34 or newer" }}
+        {{- end }}
+          - --enable-major-upgrade
+          - {{ printf "--major-upgrade-namespace=%s" (required "majorUpgrade.namespace is required when preflight is enabled" .Values.majorUpgrade.namespace) | quote }}
+        {{- end }}
           - --health-probe-bind-address=:8081
         {{- if .Values.metrics.enabled }}
           - --metrics-bind-address=:8443

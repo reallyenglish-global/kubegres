@@ -44,3 +44,9 @@ The main settings are available in `values.yaml`: controller image, resources,
 metrics service, leader election, scheduling constraints, and security contexts.
 The chart defaults to HTTPS metrics on port 8443, matching the repository's
 Kustomize installation.
+## MajorUpgrade preflight (off by default)
+
+Enable only in a trusted, existing namespace by setting `majorUpgrade.enabled`
+and `majorUpgrade.namespace` and retaining `leaderElection.enabled=true`. Use
+an image with preflight support and upgrade the CRD separately before enabling.
+See the [preflight scope and admission requirements](../../docs/postgres-major-upgrades.md).
