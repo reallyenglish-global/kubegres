@@ -7628,6 +7628,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret explicitly mounts a service/credential file bundle read-only
+                      at /credentials. Nothing is inherited from either database workload.
+                    type: string
                   image:
                     description: Image is the image in which the hook runs.
                     minLength: 1
@@ -7673,6 +7678,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret explicitly mounts a service/credential file bundle read-only
+                      at /credentials. Nothing is inherited from either database workload.
+                    type: string
                   image:
                     description: Image is the image in which the hook runs.
                     minLength: 1
@@ -7718,6 +7728,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret explicitly mounts a service/credential file bundle read-only
+                      at /credentials. Nothing is inherited from either database workload.
+                    type: string
                   image:
                     description: Image is the image in which the hook runs.
                     minLength: 1
@@ -7763,6 +7778,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret explicitly mounts a service/credential file bundle read-only
+                      at /credentials. Nothing is inherited from either database workload.
+                    type: string
                   image:
                     description: Image is the image in which the hook runs.
                     minLength: 1
@@ -7807,6 +7827,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret explicitly mounts a service/credential file bundle read-only
+                      at /credentials. Nothing is inherited from either database workload.
+                    type: string
                   image:
                     description: Image is the image in which the hook runs.
                     minLength: 1
@@ -7879,6 +7904,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  credentialsSecret:
+                    description: |-
+                      CredentialsSecret explicitly mounts a service/credential file bundle read-only
+                      at /credentials. Nothing is inherited from either database workload.
+                    type: string
                   image:
                     description: Image is the image in which the hook runs.
                     minLength: 1
@@ -7983,6 +8013,61 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              onlineRun:
+                description: |-
+                  MajorUpgradeOnlineRun is a durable, copy-only execution journal. A missing
+                  claimed Job consumes the attempt; it is never replayed. Locks are retained.
+                properties:
+                  claim:
+                    type: string
+                  completedJobs:
+                    items:
+                      type: string
+                    type: array
+                  digest:
+                    type: string
+                  generation:
+                    format: int64
+                    type: integer
+                  id:
+                    type: string
+                  jobUID:
+                    type: string
+                  sourceSpecDigest:
+                    type: string
+                  step:
+                    format: int32
+                    maximum: 4
+                    minimum: 0
+                    type: integer
+                  stopped:
+                    type: boolean
+                  targetSpecDigest:
+                    type: string
+                required:
+                - digest
+                - generation
+                - id
+                - sourceSpecDigest
+                - step
+                - targetSpecDigest
+                type: object
+                x-kubernetes-validations:
+                - message: online run snapshot is immutable
+                  rule: self.generation == oldSelf.generation && self.id == oldSelf.id
+                    && self.digest == oldSelf.digest && self.sourceSpecDigest == oldSelf.sourceSpecDigest
+                    && self.targetSpecDigest == oldSelf.targetSpecDigest
+                - message: online steps cannot rewind or skip
+                  rule: self.step == oldSelf.step || self.step == oldSelf.step + 1
+                - message: stopped online run cannot reopen
+                  rule: '!has(oldSelf.stopped) || !oldSelf.stopped || (has(self.stopped)
+                    && self.stopped)'
+                - message: claimed step cannot be replayed
+                  rule: self.step != oldSelf.step || !has(oldSelf.claim) || size(oldSelf.claim)
+                    == 0 || (has(self.claim) && self.claim == oldSelf.claim)
+                - message: observed online Job UID cannot change
+                  rule: self.step != oldSelf.step || !has(oldSelf.jobUID) || size(oldSelf.jobUID)
+                    == 0 || (has(self.jobUID) && self.jobUID == oldSelf.jobUID)
               phase:
                 description: MajorUpgradePhase describes the controller-visible lifecycle
                   of a planned upgrade.
@@ -8023,6 +8108,9 @@ spec:
         - message: preflight dispatch claim cannot be cleared
           rule: '!has(oldSelf.status) || !has(oldSelf.status.preflightRun) || (has(self.status)
             && has(self.status.preflightRun))'
+        - message: online run claim cannot be cleared
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.onlineRun) || (has(self.status)
+            && has(self.status.onlineRun))'
     served: true
     storage: true
     subresources:

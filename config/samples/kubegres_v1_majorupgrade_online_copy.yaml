@@ -1,0 +1,40 @@
+# Deliberately inert and non-runnable: replace UIDs, names, credentials Secret
+# and the all-zero example hook digest with reviewed deployment values.
+# See docs/postgres-major-upgrade-online-copy.md. No approval is included.
+apiVersion: kubegres.reactive-tech.io/v1
+kind: MajorUpgrade
+metadata:
+  name: example-online-copy
+  namespace: upgrade-ops
+spec:
+  sourceKubegres: blue
+  sourceUID: REPLACE_SOURCE_UID
+  targetKubegres: green
+  targetUID: REPLACE_TARGET_UID
+  sourceImage: postgres:17
+  targetImage: postgres:18
+  strategy: logical-replication
+  preflight:
+    image: example.invalid/logical-copy@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    credentialsSecret: reviewed-online-credentials
+    command: [bash, /usr/local/bin/logical-copy]
+    args: [preflight]
+  bootstrap:
+    image: example.invalid/logical-copy@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    credentialsSecret: reviewed-online-credentials
+    command: [bash, /usr/local/bin/logical-copy]
+    args: [bootstrap]
+  copy:
+    image: example.invalid/logical-copy@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    credentialsSecret: reviewed-online-credentials
+    command: [bash, /usr/local/bin/logical-copy]
+    args: [copy]
+  validate:
+    image: example.invalid/logical-copy@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    credentialsSecret: reviewed-online-credentials
+    command: [bash, /usr/local/bin/logical-copy]
+    args: [validate]
+  # Required API field, never dispatched by the online-copy runner.
+  cutover:
+    image: example.invalid/logical-copy@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    command: [/bin/false]

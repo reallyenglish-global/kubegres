@@ -1,0 +1,6 @@
+# Build locally, review, and pin the resulting image digest in the plan.
+# No credentials, network configuration or deployment policy belong in this image.
+FROM docker.io/library/postgres:18@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
+COPY logical-copy.sh /usr/local/bin/logical-copy
+USER 65532:65532
+ENTRYPOINT ["bash", "/usr/local/bin/logical-copy"]
