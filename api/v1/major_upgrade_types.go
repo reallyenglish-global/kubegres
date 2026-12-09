@@ -25,6 +25,9 @@ const (
 // Kubegres does not invent pg_upgrade, logical-replication, or application
 // cutover commands; the owner supplies those commands or a ConfigMap script.
 type MajorUpgradeHook struct {
+	// CredentialsSecret explicitly mounts a service/credential file bundle read-only
+	// at /credentials. Nothing is inherited from either database workload.
+	CredentialsSecret string `json:"credentialsSecret,omitempty"`
 	// Image is the image in which the hook runs.
 	//+kubebuilder:validation:Required
 	//+kubebuilder:validation:MinLength=1
@@ -86,7 +89,30 @@ type MajorUpgradePreflightRun struct {
 	Finished   bool   `json:"finished,omitempty"`
 }
 
+// MajorUpgradeOnlineRun is a durable, copy-only execution journal. A missing
+// claimed Job consumes the attempt; it is never replayed. Locks are retained.
+// +kubebuilder:validation:XValidation:rule="self.generation == oldSelf.generation && self.id == oldSelf.id && self.digest == oldSelf.digest && self.sourceSpecDigest == oldSelf.sourceSpecDigest && self.targetSpecDigest == oldSelf.targetSpecDigest",message="online run snapshot is immutable"
+// +kubebuilder:validation:XValidation:rule="self.step == oldSelf.step || self.step == oldSelf.step + 1",message="online steps cannot rewind or skip"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.stopped) || !oldSelf.stopped || (has(self.stopped) && self.stopped)",message="stopped online run cannot reopen"
+// +kubebuilder:validation:XValidation:rule="self.step != oldSelf.step || !has(oldSelf.claim) || size(oldSelf.claim) == 0 || (has(self.claim) && self.claim == oldSelf.claim)",message="claimed step cannot be replayed"
+// +kubebuilder:validation:XValidation:rule="self.step != oldSelf.step || !has(oldSelf.jobUID) || size(oldSelf.jobUID) == 0 || (has(self.jobUID) && self.jobUID == oldSelf.jobUID)",message="observed online Job UID cannot change"
+type MajorUpgradeOnlineRun struct {
+	SourceSpecDigest string `json:"sourceSpecDigest"`
+	TargetSpecDigest string `json:"targetSpecDigest"`
+	Generation       int64  `json:"generation"`
+	ID               string `json:"id"`
+	Digest           string `json:"digest"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=4
+	Step          int32    `json:"step"`
+	Claim         string   `json:"claim,omitempty"`
+	JobUID        string   `json:"jobUID,omitempty"`
+	Stopped       bool     `json:"stopped,omitempty"`
+	CompletedJobs []string `json:"completedJobs,omitempty"`
+}
+
 type MajorUpgradeStatus struct {
+	OnlineRun          *MajorUpgradeOnlineRun    `json:"onlineRun,omitempty"`
 	Phase              MajorUpgradePhase         `json:"phase,omitempty"`
 	CurrentHook        string                    `json:"currentHook,omitempty"`
 	ObservedGeneration int64                     `json:"observedGeneration,omitempty"`
@@ -97,6 +123,7 @@ type MajorUpgradeStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.preflightRun) || (has(self.status) && has(self.status.preflightRun))",message="preflight dispatch claim cannot be cleared"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.onlineRun) || (has(self.status) && has(self.status.onlineRun))",message="online run claim cannot be cleared"
 // +kubebuilder:resource:shortName=pgmajor
 // +kubebuilder:printcolumn:name="Source",type="string",JSONPath=".spec.sourceKubegres"
 // +kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetImage"

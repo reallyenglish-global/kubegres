@@ -1,10 +1,16 @@
-# PostgreSQL major upgrades: preflight only
+# PostgreSQL major upgrades: opt-in execution modes
 
-A major-version image edit is not a Kubegres StatefulSet rollout. The separate
-`MajorUpgrade` API describes a future workflow, but the optional controller
-only runs `preflight`. It never runs `bootstrap`, `copy`, `validate`, `cutover`,
-or `cleanup`, even when preflight succeeds. It does not change database
-workloads, storage, routing, credentials, or network policy.
+The default remains inert. The `approve-preflight` mode below still executes
+only preflight. A separate, explicitly approved [online-copy runner](postgres-major-upgrade-online-copy.md)
+can execute preflight, bootstrap, copy and freeze/validation Jobs. Neither mode
+executes cutover or cleanup, changes routing, or completes a production upgrade.
+
+## Preflight-only mode
+
+A major-version image edit is not a Kubegres StatefulSet rollout. With only
+`approve-preflight`, the optional controller never runs `bootstrap`, `copy`,
+`validate`, `cutover`, or `cleanup`, even when preflight succeeds. It does not
+change database workloads, storage, routing, credentials, or network policy.
 
 ## Enablement and trust boundary
 
@@ -91,7 +97,7 @@ The [single-database dump/restore rehearsal](postgres-major-upgrade-dump-restore
 can be run independently against disposable PostgreSQL primaries. It is **not**
 a `MajorUpgrade` hook, and it does not enable the controller's copy stage.
 
-Future controller work includes PostgreSQL compatibility checks, safe hook
-inputs, exclusivity/fencing for migration, bootstrap/data copy, validation,
-cutover approval, and cleanup. No production upgrade is supported by this
-foundation.
+The separate online-copy mode is a bounded extension, not a production upgrade.
+Routing, endpoint/application checks, deployment-qualified fencing, durable
+backup/restore/PITR qualification and separately approved cleanup remain future
+controller work. Keep issue #101 open until those acceptance gates are met.

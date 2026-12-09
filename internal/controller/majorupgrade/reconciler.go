@@ -27,7 +27,8 @@ const (
 	pollInterval       = 5 * time.Second
 )
 
-// Reconciler owns only MajorUpgrade status and its single preflight Job.
+// Reconciler owns MajorUpgrade status and its opted-in one-shot Jobs. The
+// legacy approval remains preflight-only; online-copy has a separate opt-in.
 // Reader must bypass the informer cache: a stale read is not evidence that a
 // Job is absent or that a particular generation is still approved.
 type Reconciler struct {
@@ -61,6 +62,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if !plan.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
+	}
+	if _, online := plan.Annotations[OnlineApprovalAnnotation]; online || plan.Status.OnlineRun != nil {
+		return r.reconcileOnline(ctx, &plan)
 	}
 	if run := plan.Status.PreflightRun; run != nil {
 		if run.Generation != plan.Generation {

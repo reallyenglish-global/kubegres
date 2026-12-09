@@ -70,10 +70,17 @@ test-bootstrap-native: ## Run opt-in disposable real PostgreSQL bootstrap regres
 test-major-upgrade-dump-restore: ## Run opt-in PostgreSQL 17-to-18 dump/restore regression on an isolated Docker network.
 	bash tests/major_upgrade_dump_restore.sh
 
+.PHONY: test-major-upgrade-logical-replication
+test-major-upgrade-logical-replication: ## Run isolated PostgreSQL 17-to-18 logical-replication contract fixture.
+	bash tests/major_upgrade_logical_replication.sh
+	KUBEGRES_LOGICAL_FAULT=barrier bash tests/major_upgrade_logical_replication.sh
+	KUBEGRES_LOGICAL_FAULT=data bash tests/major_upgrade_logical_replication.sh
+
 .PHONY: test-fast
 test-fast: ## Fail fast on pure configuration, cleanup, compilation, and shard coverage.
 	bash -n examples/major-upgrade/dump-restore.sh
 	bash -n tests/major_upgrade_dump_restore.sh
+	bash -n examples/major-upgrade/logical-copy.sh tests/major_upgrade_logical_replication.sh tests/logical_copy_fixture.sh
 	go test ./api/... ./internal/controller/... ./internal/test/util/... -count=1 -timeout=2m
 	go vet ./...
 	mkdir -p artifacts/reports
