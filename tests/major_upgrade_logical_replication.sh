@@ -7,13 +7,24 @@ target_image=docker.io/library/postgres:18@sha256:c699303802144847d238196173655d
 docker_local() { env -u DOCKER_CONTEXT -u DOCKER_HOST docker --host unix:///var/run/docker.sock "$@"; }
 work=$(mktemp -d "${TMPDIR:-${RUNNER_TEMP:-/tmp}}/kubegres-logical-XXXXXXXX"); name=${work##*/}; name=${name,,}
 network= source= target= replacement=
-cleanup() { local rc=$?; for id in "$source" "$target" "$replacement"; do [[ -z $id ]] || docker_local rm -fv "$id" >/dev/null || rc=1; done; [[ -z $network ]] || docker_local network rm "$network" >/dev/null || rc=1; rm -rf "$work"; exit "$rc"; }
+cleanup() {
+ local rc=$?
+ if [[ $rc != 0 && -n ${KUBEGRES_LOGICAL_EVIDENCE_DIR:-} ]]; then
+  for side in source target; do
+   local id=${!side}
+   [[ -z $id ]] || docker_local logs --tail 100 "$id" > "$KUBEGRES_LOGICAL_EVIDENCE_DIR/$name-$side.log" 2>&1 || true
+  done
+ fi
+ for id in "$source" "$target" "$replacement"; do [[ -z $id ]] || docker_local rm -fv "$id" >/dev/null || rc=1; done
+ [[ -z $network ]] || docker_local network rm "$network" >/dev/null || rc=1
+ rm -rf "$work"; exit "$rc"
+}
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for image in "$source_image" "$target_image"; do docker_local image inspect "$image" >/dev/null 2>&1 || docker_local pull "$image"; done
 network=$(docker_local network create --internal "$name")
 password=$(openssl rand -hex 24); printf '%s' "$password" > "$work/password"
-start() { local side=$1 image=$2; shift 2; docker_local run -d --memory=512m --cpus=1 --name "$name-$side" --network "$network" --network-alias "pg-$side" -v "$work/password:/pw:ro" -e POSTGRES_PASSWORD_FILE=/pw "$image" "$@"; }
+start() { local side=$1 image=$2; shift 2; docker_local run -d --init --memory=512m --cpus=1 --name "$name-$side" --network "$network" --network-alias "pg-$side" -v "$work/password:/pw:ro" -e POSTGRES_PASSWORD_FILE=/pw "$image" "$@"; }
 source=$(start source "$source_image" -c wal_level=logical -c max_replication_slots=4 -c max_wal_senders=4 -c max_slot_wal_keep_size=64MB)
 target=$(start target "$target_image")
 replacement=$(start replacement "$source_image")

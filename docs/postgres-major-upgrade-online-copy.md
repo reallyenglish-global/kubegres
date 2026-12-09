@@ -138,9 +138,12 @@ is fabricated independently of command exit. This verifies orchestration and SQL
 **not Kubernetes scheduling, Pod replacement, Secret projection or a Kind online
 migration**. A full Kind migration/restart test remains an issue #101 gate.
 
-The fixture blocks initial target table synchronization while source inserts,
-updates and deletes occur, then verifies all rows after the final freeze,
-watermark/origin, sequence handoff and denied post-fence writes. It rejects
+The fixture gates the first COPY statement inside a real table-sync worker and
+observes that worker waiting on its advisory lock. Source inserts, updates and
+deletes therefore occur **after the publisher copy snapshot**, not merely before
+an initial snapshot starts. It then verifies all rows after the final freeze,
+watermark/origin, sequence handoff, termination of an existing writer session and
+denied post-fence writes. It rejects
 unsupported objects, source DDL drift, zero WAL budget, disabled replication,
 actual slot deletion and a replacement PG17 publisher with a different system ID.
 Separate fresh runs block the final barrier or corrupt target data: the actual

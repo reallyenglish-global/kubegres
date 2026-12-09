@@ -208,7 +208,7 @@ func TestOnlineRealMigration(t *testing.T) {
 				dockerRun("bash", "-c", "for i in {1..100}; do test ! -f /copy-lock-ready || exit 0; sleep .1; done; exit 1")
 			}
 			if c.Name == "validate" {
-				dockerRun("test", "-f", "/concurrent-write-proven")
+				dockerRun("bash", "-c", "test -f /concurrent-write-proven || { echo 'post-snapshot writes not proven'; exit 1; }")
 				dockerRun("bash", "/fixture.sh", "lag")
 				if os.Getenv("KUBEGRES_LOGICAL_FAULT") == "data" {
 					dockerRun("bash", "-c", "PGSERVICEFILE=/credentials/pg_service.conf psql -XqAt -v ON_ERROR_STOP=1 service=target -c \"UPDATE items SET payload='corrupted' WHERE id=1\"")
