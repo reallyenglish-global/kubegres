@@ -453,3 +453,94 @@ func TestCronTaskNameIsDeterministicAndBounded(t *testing.T) {
 		t.Fatalf("expected bounded deterministic CronJob name, got %q", name)
 	}
 }
+func TestCronTaskMountOwnership(t *testing.T) {
+	for _, tc := range []string{"second path", "defaulted ConfigMap", "occupied task source", "occupied script source", "unowned ConfigMap", "sidecar", "init container", "another task path"} {
+		t.Run(tc, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := batch.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			task := postgresV1.KubegresCronTask{Name: "analyse", Schedule: "15 2 * * *", Image: "postgres:16"}
+			script := postgresV1.KubegresCronTaskScript{ConfigMapName: "old", Key: "run.sh", MountPath: "/scripts/run.sh"}
+			volume := core.Volume{Name: "data", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}}
+			first := core.VolumeMount{Name: "data", MountPath: "/data"}
+			second := core.VolumeMount{Name: "data", MountPath: "/other"}
+			switch tc {
+			case "second path", "defaulted ConfigMap":
+				if tc == "defaulted ConfigMap" {
+					volume.VolumeSource = core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "settings"}}}
+				}
+				task.Volumes = []core.Volume{volume}
+				task.VolumeMounts = []core.VolumeMount{first}
+			case "sidecar", "init container", "another task path":
+				task.Script = &script
+			}
+			pg := &postgresV1.Kubegres{ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: "db"}, Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{task}}}
+			cx := context.Background()
+			enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: cx, Kubegres: pg})
+			seed := enforcer.newCronJob(task).DeepCopy()
+			pod := &seed.Spec.JobTemplate.Spec.Template.Spec
+			wanted := &pg.Spec.CronTasks[0]
+			allow := tc == "second path" || tc == "defaulted ConfigMap"
+			switch tc {
+			case "second path", "defaulted ConfigMap":
+				if tc == "defaulted ConfigMap" {
+					mode := int32(0644)
+					pod.Volumes[0].ConfigMap.DefaultMode = &mode
+				}
+				wanted.VolumeMounts = []core.VolumeMount{first, second}
+			case "occupied task source":
+				pod.Volumes = []core.Volume{{Name: "data", VolumeSource: core.VolumeSource{Secret: &core.SecretVolumeSource{SecretName: "other"}}}}
+				wanted.Volumes = []core.Volume{volume}
+				wanted.VolumeMounts = []core.VolumeMount{first}
+			case "occupied script source", "unowned ConfigMap":
+				volume.Name = cronTaskScriptVolume
+				if tc == "unowned ConfigMap" {
+					volume.VolumeSource = core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "other"}}}
+				}
+				pod.Volumes = []core.Volume{volume}
+				wanted.Script = &script
+			default:
+				observer := core.Container{Name: "observer", Image: "keep", VolumeMounts: []core.VolumeMount{{Name: cronTaskScriptVolume, MountPath: "/observe"}}}
+				switch tc {
+				case "sidecar":
+					pod.Containers = append(pod.Containers, observer)
+				case "init container":
+					pod.InitContainers = []core.Container{observer}
+				case "another task path":
+					pod.Containers[0].VolumeMounts = append(pod.Containers[0].VolumeMounts, observer.VolumeMounts[0])
+				}
+				changed := script
+				changed.ConfigMapName = "new"
+				changed.Key = "new.sh"
+				wanted.Script = &changed
+			}
+			writes := 0
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{Update: func(x context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+				writes++
+				return c.Update(x, o, opts...)
+			}}).Build()
+			enforcer.kubegresContext.Client = c
+			for pass := 1; pass <= 2; pass++ {
+				err := enforcer.EnforceSpec()
+				if !allow {
+					if err == nil || writes != 0 {
+						t.Fatalf("expected conflict without writes; err=%v writes=%d", err, writes)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := &batch.CronJob{}
+				if err := c.Get(cx, client.ObjectKeyFromObject(seed), got); err != nil {
+					t.Fatal(err)
+				}
+				mounts := got.Spec.JobTemplate.Spec.Template.Spec.Containers[0].VolumeMounts
+				if writes != 1 || len(mounts) != 2 || mounts[0].MountPath != first.MountPath || mounts[1].MountPath != second.MountPath || mounts[1].Name != second.Name {
+					t.Fatalf("pass %d: mounts=%v writes=%d", pass, mounts, writes)
+				}
+			}
+		})
+	}
+}

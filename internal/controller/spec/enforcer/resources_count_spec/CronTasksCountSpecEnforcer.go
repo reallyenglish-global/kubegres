@@ -7,6 +7,7 @@ import (
 
 	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	postgresV1 "reactive-tech.io/kubegres/api/v1"
@@ -81,7 +82,11 @@ func (r *CronTasksCountSpecEnforcer) reconcileTask(task postgresV1.KubegresCronT
 	if !r.isManagedCronTask(current) {
 		return fmt.Errorf("CronJob %q already exists but is not managed by this Kubegres cron task", current.Name)
 	}
-	if !reconcileOwnedCronTaskFields(current, desired) {
+	storageChanged, err := reconcileTaskStorage(&current.Spec.JobTemplate.Spec.Template.Spec, &desired.Spec.JobTemplate.Spec.Template.Spec, task.Script)
+	if err != nil {
+		return fmt.Errorf("CronJob %q: %w", current.Name, err)
+	}
+	if !reconcileOwnedCronTaskFields(current, desired) && !storageChanged {
 		return nil
 	}
 	return r.kubegresContext.Client.Update(r.kubegresContext.Ctx, current)
@@ -161,131 +166,119 @@ func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
 			changed = true
 		}
 	}
-	var desiredScriptVolume *core.Volume
-	var desiredScriptMount *core.VolumeMount
-	for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Volumes {
-		volume := &desired.Spec.JobTemplate.Spec.Template.Spec.Volumes[i]
-		if volume.Name == cronTaskScriptVolume && volume.ConfigMap != nil {
-			desiredScriptVolume = volume
-			break
-		}
-	}
-	// Install explicitly configured task volumes only when their names are
-	// unoccupied. Existing same-name volumes may be user/API-owned and are not
-	// safe to overwrite based on name alone.
-	podSpec := &current.Spec.JobTemplate.Spec.Template.Spec
-	desiredPodSpec := &desired.Spec.JobTemplate.Spec.Template.Spec
-	for i := range desiredPodSpec.Volumes {
-		wanted := &desiredPodSpec.Volumes[i]
-		if wanted.Name == cronTaskScriptVolume && desiredScriptVolume != nil {
-			continue
-		}
-		found := false
-		for j := range podSpec.Volumes {
-			if podSpec.Volumes[j].Name == wanted.Name {
-				found = true
-				break
-			}
-		}
-		if !found {
-			podSpec.Volumes = append(podSpec.Volumes, *wanted.DeepCopy())
-			changed = true
-		}
-	}
-	if desiredScriptVolume != nil {
-		found := false
-		for i := range podSpec.Volumes {
-			volume := &podSpec.Volumes[i]
-			if volume.Name != cronTaskScriptVolume {
-				continue
-			}
-			found = true
-			if volume.ConfigMap != nil && volume.ConfigMap.Name != desiredScriptVolume.ConfigMap.Name {
-				volume.ConfigMap.Name = desiredScriptVolume.ConfigMap.Name
-				changed = true
-			}
-		}
-		if !found {
-			podSpec.Volumes = append(podSpec.Volumes, *desiredScriptVolume.DeepCopy())
-			changed = true
-		}
-		for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Containers {
-			container := &desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
-			if container.Name == cronTaskContainerName {
-				for j := range container.VolumeMounts {
-					if container.VolumeMounts[j].Name == cronTaskScriptVolume {
-						desiredScriptMount = &container.VolumeMounts[j]
-						break
-					}
-				}
-				break
-			}
-		}
-		if desiredScriptMount != nil {
-			for i := range podSpec.Containers {
-				container := &podSpec.Containers[i]
-				if container.Name != cronTaskContainerName {
-					continue
-				}
-				mountFound := false
-				for j := range container.VolumeMounts {
-					mount := &container.VolumeMounts[j]
-					if mount.MountPath != desiredScriptMount.MountPath {
-						continue
-					}
-					mountFound = true
-					if mount.Name == cronTaskScriptVolume && mount.SubPath != desiredScriptMount.SubPath {
-						mount.SubPath = desiredScriptMount.SubPath
-						changed = true
-					}
-				}
-				if !mountFound {
-					collision := false
-					for j := range container.VolumeMounts {
-						if container.VolumeMounts[j].Name == desiredScriptMount.Name || container.VolumeMounts[j].MountPath == desiredScriptMount.MountPath {
-							collision = true
-							break
-						}
-					}
-					if !collision {
-						container.VolumeMounts = append(container.VolumeMounts, *desiredScriptMount.DeepCopy())
-						changed = true
-					}
-				}
-			}
-		}
-	}
-	// Install explicit mounts only when both the path and name are free. Same
-	// volume names at different paths are valid and remain untouched.
-	for i := range desiredPodSpec.Containers {
-		wantedContainer := &desiredPodSpec.Containers[i]
-		if wantedContainer.Name != cronTaskContainerName {
-			continue
-		}
-		for j := range wantedContainer.VolumeMounts {
-			wanted := &wantedContainer.VolumeMounts[j]
-			if wanted.Name == cronTaskScriptVolume && desiredScriptMount != nil {
-				continue
-			}
-			for k := range podSpec.Containers {
-				container := &podSpec.Containers[k]
-				if container.Name != cronTaskContainerName {
-					continue
-				}
-				foundName, foundPath := false, false
-				for m := range container.VolumeMounts {
-					mount := &container.VolumeMounts[m]
-					foundName = foundName || mount.Name == wanted.Name
-					foundPath = foundPath || mount.MountPath == wanted.MountPath
-				}
-				if !foundName && !foundPath {
-					container.VolumeMounts = append(container.VolumeMounts, *wanted.DeepCopy())
-					changed = true
-				}
-			}
-		}
-	}
 	return changed
+}
+
+// Mount paths are unique per container, but a volume can serve multiple paths.
+// Validate sources before attaching anything. On conflict the caller discards
+// the local object, including any earlier changes in this reconcile.
+func reconcileTaskStorage(pod, desired *core.PodSpec, script *postgresV1.KubegresCronTaskScript) (bool, error) {
+	idx := slices.IndexFunc(pod.Containers, func(c core.Container) bool { return c.Name == cronTaskContainerName })
+	if idx < 0 {
+		return false, fmt.Errorf("missing task container %q", cronTaskContainerName)
+	}
+	task := &pod.Containers[idx]
+	changed := false
+	configured := map[string]bool{}
+	for _, want := range desired.Volumes {
+		if configured[want.Name] {
+			return false, fmt.Errorf("duplicate task volume %q", want.Name)
+		}
+		configured[want.Name] = true
+		i := slices.IndexFunc(pod.Volumes, func(v core.Volume) bool { return v.Name == want.Name })
+		if i < 0 {
+			pod.Volumes = append(pod.Volumes, *want.DeepCopy())
+			changed = true
+			continue
+		}
+		live := &pod.Volumes[i]
+		if sameTaskVolumeSource(live.VolumeSource, want.VolumeSource) {
+			continue
+		}
+		// Only a generated script mount at its configured path can authorize
+		// rotating the ConfigMap. The reserved name alone is not ownership.
+		if script == nil || want.Name != cronTaskScriptVolume || live.ConfigMap == nil || !exclusiveScriptMount(pod, task, script.MountPath) {
+			return false, fmt.Errorf("incompatible or shared task volume %q", want.Name)
+		}
+		rotated := live.DeepCopy()
+		rotated.ConfigMap.Name = script.ConfigMapName
+		if !sameTaskVolumeSource(rotated.VolumeSource, want.VolumeSource) {
+			return false, fmt.Errorf("incompatible script source %q", want.Name)
+		}
+		live.ConfigMap.Name = script.ConfigMapName
+		changed = true
+	}
+	// newCronJob builds exactly one desired container.
+	for _, want := range desired.Containers[0].VolumeMounts {
+		if !configured[want.Name] {
+			return false, fmt.Errorf("task mount %q has no configured volume", want.MountPath)
+		}
+		i := slices.IndexFunc(task.VolumeMounts, func(m core.VolumeMount) bool { return m.MountPath == want.MountPath })
+		if i < 0 {
+			task.VolumeMounts = append(task.VolumeMounts, *want.DeepCopy())
+			changed = true
+			continue
+		}
+		live := &task.VolumeMounts[i]
+		if live.Name != want.Name {
+			return false, fmt.Errorf("task mount path %q is occupied", want.MountPath)
+		}
+		if script != nil && want.Name == cronTaskScriptVolume && want.MountPath == script.MountPath && live.SubPath != want.SubPath {
+			if live.SubPath == "" || live.SubPathExpr != "" {
+				return false, fmt.Errorf("script mount path %q is occupied", want.MountPath)
+			}
+			live.SubPath = want.SubPath
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func exclusiveScriptMount(pod *core.PodSpec, task *core.Container, path string) bool {
+	found := false
+	for _, containers := range [][]core.Container{pod.Containers, pod.InitContainers} {
+		for i := range containers {
+			for _, m := range containers[i].VolumeMounts {
+				if m.Name != cronTaskScriptVolume {
+					continue
+				}
+				if &containers[i] != task || m.MountPath != path || m.SubPath == "" || m.SubPathExpr != "" {
+					return false
+				}
+				found = true
+			}
+		}
+	}
+	for _, c := range pod.EphemeralContainers {
+		for _, m := range c.VolumeMounts {
+			if m.Name == cronTaskScriptVolume {
+				return false
+			}
+		}
+	}
+	return found
+}
+
+func sameTaskVolumeSource(a, b core.VolumeSource) bool {
+	normalize := func(v core.VolumeSource) core.VolumeSource {
+		mode := int32(0644)
+		switch {
+		case v.ConfigMap != nil && v.ConfigMap.DefaultMode == nil:
+			v.ConfigMap = v.ConfigMap.DeepCopy()
+			v.ConfigMap.DefaultMode = &mode
+		case v.Secret != nil && v.Secret.DefaultMode == nil:
+			v.Secret = v.Secret.DeepCopy()
+			v.Secret.DefaultMode = &mode
+		case v.Projected != nil && v.Projected.DefaultMode == nil:
+			v.Projected = v.Projected.DeepCopy()
+			v.Projected.DefaultMode = &mode
+		case v.DownwardAPI != nil && v.DownwardAPI.DefaultMode == nil:
+			v.DownwardAPI = v.DownwardAPI.DeepCopy()
+			v.DownwardAPI.DefaultMode = &mode
+		}
+		return v
+	}
+	return equality.Semantic.DeepEqual(normalize(a), normalize(b))
 }
 
 func (r *CronTasksCountSpecEnforcer) newCronJob(task postgresV1.KubegresCronTask) *batch.CronJob {
