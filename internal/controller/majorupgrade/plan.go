@@ -11,7 +11,7 @@ import (
 var taggedImage = regexp.MustCompile(`:(\d+)(?:\.\d+){0,2}$`)
 
 // Validate rejects unsafe shortcuts before a workflow can touch either cluster.
-// Major upgrades require immutable source evidence, a different major version,
+// Major upgrades require numeric image tags with an increasing major version,
 // and explicit user-owned hooks for every irreversible phase.
 func Validate(spec kubegresv1.MajorUpgradeSpec) error {
 	if spec.SourceKubegres == "" || spec.SourceImage == "" || spec.TargetImage == "" {
@@ -28,17 +28,20 @@ func Validate(spec kubegresv1.MajorUpgradeSpec) error {
 	if err != nil {
 		return fmt.Errorf("targetImage: %w", err)
 	}
-	if sourceMajor == targetMajor {
-		return fmt.Errorf("targetImage must use a different PostgreSQL major version")
+	if sourceMajor >= targetMajor {
+		return fmt.Errorf("targetImage must use a newer PostgreSQL major version")
 	}
 	if spec.Strategy != kubegresv1.MajorUpgradeLogicalReplication && spec.Strategy != kubegresv1.MajorUpgradeDumpRestore {
 		return fmt.Errorf("unsupported strategy %q", spec.Strategy)
 	}
-	for name, hook := range map[string]kubegresv1.MajorUpgradeHook{
-		"preflight": spec.Preflight, "bootstrap": spec.Bootstrap, "copy": spec.Copy,
-		"validate": spec.Validate, "cutover": spec.Cutover,
+	for _, stage := range []struct {
+		name string
+		hook kubegresv1.MajorUpgradeHook
+	}{
+		{"preflight", spec.Preflight}, {"bootstrap", spec.Bootstrap}, {"copy", spec.Copy},
+		{"validate", spec.Validate}, {"cutover", spec.Cutover},
 	} {
-		if err := validateHook(name, hook); err != nil {
+		if err := validateHook(stage.name, stage.hook); err != nil {
 			return err
 		}
 	}
