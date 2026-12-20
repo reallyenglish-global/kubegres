@@ -260,25 +260,48 @@ func exclusiveScriptMount(pod *core.PodSpec, task *core.Container, path string) 
 }
 
 func sameTaskVolumeSource(a, b core.VolumeSource) bool {
-	normalize := func(v core.VolumeSource) core.VolumeSource {
+	if equality.Semantic.DeepEqual(a, b) {
+		return true
+	}
+	// Compare defaulted copies: never write defaults back to either object.
+	normalize := func(source core.VolumeSource) *core.VolumeSource {
+		v := source.DeepCopy()
 		mode := int32(0644)
 		switch {
 		case v.ConfigMap != nil && v.ConfigMap.DefaultMode == nil:
-			v.ConfigMap = v.ConfigMap.DeepCopy()
 			v.ConfigMap.DefaultMode = &mode
 		case v.Secret != nil && v.Secret.DefaultMode == nil:
-			v.Secret = v.Secret.DeepCopy()
 			v.Secret.DefaultMode = &mode
-		case v.Projected != nil && v.Projected.DefaultMode == nil:
-			v.Projected = v.Projected.DeepCopy()
-			v.Projected.DefaultMode = &mode
-		case v.DownwardAPI != nil && v.DownwardAPI.DefaultMode == nil:
-			v.DownwardAPI = v.DownwardAPI.DeepCopy()
-			v.DownwardAPI.DefaultMode = &mode
+		case v.Projected != nil:
+			if v.Projected.DefaultMode == nil {
+				v.Projected.DefaultMode = &mode
+			}
+			for _, projection := range v.Projected.Sources {
+				if token := projection.ServiceAccountToken; token != nil && token.ExpirationSeconds == nil {
+					seconds := int64(3600)
+					token.ExpirationSeconds = &seconds
+				}
+				if projection.DownwardAPI != nil {
+					defaultTaskFieldRefs(projection.DownwardAPI.Items)
+				}
+			}
+		case v.DownwardAPI != nil:
+			if v.DownwardAPI.DefaultMode == nil {
+				v.DownwardAPI.DefaultMode = &mode
+			}
+			defaultTaskFieldRefs(v.DownwardAPI.Items)
 		}
 		return v
 	}
 	return equality.Semantic.DeepEqual(normalize(a), normalize(b))
+}
+
+func defaultTaskFieldRefs(items []core.DownwardAPIVolumeFile) {
+	for _, item := range items {
+		if ref := item.FieldRef; ref != nil && ref.APIVersion == "" {
+			ref.APIVersion = "v1"
+		}
+	}
 }
 
 func (r *CronTasksCountSpecEnforcer) newCronJob(task postgresV1.KubegresCronTask) *batch.CronJob {

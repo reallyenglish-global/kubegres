@@ -454,7 +454,7 @@ func TestCronTaskNameIsDeterministicAndBounded(t *testing.T) {
 	}
 }
 func TestCronTaskMountOwnership(t *testing.T) {
-	for _, tc := range []string{"second path", "defaulted ConfigMap", "occupied task source", "occupied script source", "unowned ConfigMap", "sidecar", "init container", "another task path"} {
+	for _, tc := range []string{"second path", "defaulted ConfigMap", "defaulted token", "different token lifetime", "occupied task source", "occupied script source", "unowned ConfigMap", "sidecar", "init container", "another task path"} {
 		t.Run(tc, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			if err := batch.AddToScheme(scheme); err != nil {
@@ -466,9 +466,12 @@ func TestCronTaskMountOwnership(t *testing.T) {
 			first := core.VolumeMount{Name: "data", MountPath: "/data"}
 			second := core.VolumeMount{Name: "data", MountPath: "/other"}
 			switch tc {
-			case "second path", "defaulted ConfigMap":
+			case "second path", "defaulted ConfigMap", "defaulted token", "different token lifetime":
 				if tc == "defaulted ConfigMap" {
 					volume.VolumeSource = core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "settings"}}}
+				}
+				if tc == "defaulted token" || tc == "different token lifetime" {
+					volume.VolumeSource = core.VolumeSource{Projected: &core.ProjectedVolumeSource{Sources: []core.VolumeProjection{{ServiceAccountToken: &core.ServiceAccountTokenProjection{Path: "token"}}}}}
 				}
 				task.Volumes = []core.Volume{volume}
 				task.VolumeMounts = []core.VolumeMount{first}
@@ -481,12 +484,20 @@ func TestCronTaskMountOwnership(t *testing.T) {
 			seed := enforcer.newCronJob(task).DeepCopy()
 			pod := &seed.Spec.JobTemplate.Spec.Template.Spec
 			wanted := &pg.Spec.CronTasks[0]
-			allow := tc == "second path" || tc == "defaulted ConfigMap"
+			allow := tc == "second path" || tc == "defaulted ConfigMap" || tc == "defaulted token"
 			switch tc {
-			case "second path", "defaulted ConfigMap":
+			case "second path", "defaulted ConfigMap", "defaulted token", "different token lifetime":
 				if tc == "defaulted ConfigMap" {
 					mode := int32(0644)
 					pod.Volumes[0].ConfigMap.DefaultMode = &mode
+				}
+				if tc == "defaulted token" || tc == "different token lifetime" {
+					mode, expiry := int32(0644), int64(3600)
+					if tc == "different token lifetime" {
+						expiry = 7200
+					}
+					pod.Volumes[0].Projected.DefaultMode = &mode
+					pod.Volumes[0].Projected.Sources[0].ServiceAccountToken.ExpirationSeconds = &expiry
 				}
 				wanted.VolumeMounts = []core.VolumeMount{first, second}
 			case "occupied task source":
