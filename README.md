@@ -14,16 +14,18 @@ See [CHANGELOG.md](CHANGELOG.md) for release history. If you are moving from `re
 
 ## Install
 
-Apply the manifest tracking `main` (CRDs and operator, in one file):
+Install a specific release using its `install.yaml` asset from the [Releases page](https://github.com/reallyenglish-global/kubegres/releases):
 
 ```
-kubectl apply -f https://raw.githubusercontent.com/reallyenglish-global/kubegres/main/kubegres.yaml
+kubectl apply --server-side -f https://github.com/reallyenglish-global/kubegres/releases/download/v1.23/install.yaml
 ```
 
-Or pin to a release by applying its `install.yaml` asset from the [Releases page](https://github.com/reallyenglish-global/kubegres/releases), for example:
+Use server-side apply because the Kubegres CRD exceeds the client-side apply annotation limit.
+For v1.23, use the release asset, not the raw `kubegres.yaml` at the tag, which still references v1.22.
+To follow development instead, use the manifest tracking `main`:
 
 ```
-kubectl apply -f https://github.com/reallyenglish-global/kubegres/releases/download/v1.22/install.yaml
+kubectl apply --server-side -f https://raw.githubusercontent.com/reallyenglish-global/kubegres/main/kubegres.yaml
 ```
 
 The operator image is published at `ghcr.io/reallyenglish-global/kubegres`.
