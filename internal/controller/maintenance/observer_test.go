@@ -103,6 +103,16 @@ func TestObserveMaintenance(t *testing.T) {
 		if err != nil || phase != v1.MaintenancePhaseManualIntervention || class != PlannedVoluntaryUnknown {
 			t.Errorf("%s first: %s %s %s %v", first, phase, reason, class, err)
 		}
+		var primaryNode core.Node
+		must(c.Get(ctx, client.ObjectKey{Name: "n1"}, &primaryNode))
+		primaryNode.Status.Conditions[0].Status = core.ConditionFalse
+		must(c.Status().Update(ctx, &primaryNode))
+		phase, reason, class, err = (&Observer{Reader: reader}).evaluate(ctx, op.DeepCopy(), time.Now())
+		if err != nil || phase != v1.MaintenancePhaseManualIntervention || reason != "UnexpectedDisruption" || class != PlannedVoluntaryUnknown {
+			t.Errorf("NotReady node, %s first: %s %s %s %v", first, phase, reason, class, err)
+		}
+		primaryNode.Status.Conditions[0].Status = core.ConditionTrue
+		must(c.Status().Update(ctx, &primaryNode))
 	}
 	// Race a metadata update with the pause. The eviction is gone by the
 	// next read; retrying from scratch would silently lose the stop.

@@ -221,8 +221,7 @@ func (r *Observer) observePods(ctx context.Context, db *v1.Kubegres, op *v1.Main
 	if err := r.Reader.List(ctx, &pods, client.InNamespace(db.Namespace), client.MatchingLabels{"app": db.Name}); err != nil {
 		return "", Unknown, err
 	}
-	roles := map[string]string{}
-	targetFound := false
+	nodeNames := map[string]string{}
 	// Collect evidence across the owned Pods before choosing a stop reason.
 	// A readiness loss elsewhere must not mask a witnessed eviction.
 	var unavailable, disrupted, evicted bool
@@ -240,27 +239,10 @@ func (r *Observer) observePods(ctx context.Context, db *v1.Kubegres, op *v1.Main
 			continue
 		}
 		role := pod.Labels["replicationRole"]
-		if sts.UID != ref.UID || !sts.DeletionTimestamp.IsZero() || sts.Labels["replicationRole"] != role || (role != "primary" && role != "replica") || roles[role] != "" || pod.Spec.NodeName == "" {
+		if sts.UID != ref.UID || !sts.DeletionTimestamp.IsZero() || sts.Labels["replicationRole"] != role || (role != "primary" && role != "replica") || nodeNames[role] != "" || pod.Spec.NodeName == "" {
 			return "AmbiguousTopology", Unknown, nil
 		}
-		var node core.Node
-		if err := r.Reader.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, &node); err != nil {
-			return "MissingNode", Unknown, client.IgnoreNotFound(err)
-		}
-		ready := false
-		for _, c := range node.Status.Conditions {
-			if c.Type == core.NodeReady {
-				ready = c.Status == core.ConditionTrue
-			}
-		}
-		if !ready || node.UID == "" || !node.DeletionTimestamp.IsZero() {
-			return "NodeUnavailable", Unknown, nil
-		}
-		roles[role] = string(node.UID)
-		target := op.Spec.TargetNode
-		if string(node.UID) == target.UID && (target.Name == "" || node.Name == target.Name) {
-			targetFound = true
-		}
+		nodeNames[role] = pod.Spec.NodeName
 		podReady := false
 		for _, c := range pod.Status.Conditions {
 			if c.Type == core.PodReady {
@@ -280,6 +262,33 @@ func (r *Observer) observePods(ctx context.Context, db *v1.Kubegres, op *v1.Main
 			class = ClassifyPodLoss(Input{Now: now, DisruptionReason: ReasonEvictionByEvictionAPI}).Class
 		}
 		return "UnexpectedDisruption", class, nil
+	}
+	// Check node health only after collecting disruption evidence from owned Pods.
+	roles := map[string]string{}
+	targetFound := false
+	for _, role := range []string{"primary", "replica"} {
+		nodeName := nodeNames[role]
+		if nodeName == "" {
+			continue
+		}
+		var node core.Node
+		if err := r.Reader.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
+			return "MissingNode", Unknown, client.IgnoreNotFound(err)
+		}
+		ready := false
+		for _, c := range node.Status.Conditions {
+			if c.Type == core.NodeReady {
+				ready = c.Status == core.ConditionTrue
+			}
+		}
+		if !ready || node.UID == "" || !node.DeletionTimestamp.IsZero() {
+			return "NodeUnavailable", Unknown, nil
+		}
+		roles[role] = string(node.UID)
+		target := op.Spec.TargetNode
+		if string(node.UID) == target.UID && (target.Name == "" || node.Name == target.Name) {
+			targetFound = true
+		}
 	}
 	if unavailable {
 		return "PodUnavailable", Unknown, nil
