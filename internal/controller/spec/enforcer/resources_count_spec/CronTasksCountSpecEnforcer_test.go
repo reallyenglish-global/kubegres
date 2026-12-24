@@ -231,9 +231,9 @@ func TestCronTasksEnforcerSkipsStableDefaultedCronJobWrites(t *testing.T) {
 	seed.Spec.JobTemplate.Spec.Template.Spec.DNSPolicy = core.DNSClusterFirst
 	updates := 0
 	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			updates++
-			return c.Update(ctx, obj, opts...)
+			return c.Patch(ctx, obj, p, opts...)
 		},
 	}).Build()
 	enforcer.kubegresContext.Client = kubeClient
@@ -275,9 +275,9 @@ func TestCronTasksEnforcerUpdatesOwnedDriftOnceAndPreservesUnownedFields(t *test
 	seed.Annotations = map[string]string{"legacy": "keep"}
 	updates := 0
 	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			updates++
-			return c.Update(ctx, obj, opts...)
+			return c.Patch(ctx, obj, p, opts...)
 		},
 	}).Build()
 	enforcer.kubegresContext.Client = kubeClient
@@ -323,7 +323,7 @@ func TestCronTasksEnforcerDoesNotClobberConcurrentUnrelatedData(t *testing.T) {
 	seed.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "old-image"
 	conflicted := false
 	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			if !conflicted {
 				conflicted = true
 				concurrent := &batch.CronJob{}
@@ -335,7 +335,7 @@ func TestCronTasksEnforcerDoesNotClobberConcurrentUnrelatedData(t *testing.T) {
 					return err
 				}
 			}
-			return c.Update(ctx, obj, opts...)
+			return c.Patch(ctx, obj, p, opts...)
 		},
 	}).Build()
 	enforcer.kubegresContext.Client = kubeClient
@@ -373,9 +373,9 @@ func TestCronTasksEnforcerRestoresOmittedOverridesAndTracksScriptChanges(t *test
 			postgres := &postgresV1.Kubegres{ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")}, Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{task}}}
 			enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
 			writes := 0
-			c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Update: func(cx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Patch: func(cx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
 				writes++
-				return c.Update(cx, o, opts...)
+				return c.Patch(cx, o, p, opts...)
 			}}).Build()
 			enforcer.kubegresContext.Client = c
 			if err := enforcer.EnforceSpec(); err != nil {
@@ -429,9 +429,9 @@ func TestCronTasksEnforcerTreatsNilAndEmptyCommandArgsAsEqual(t *testing.T) {
 	postgres := &postgresV1.Kubegres{ObjectMeta: metav1.ObjectMeta{Name: "database", Namespace: "default", UID: types.UID("database-uid")}, Spec: postgresV1.KubegresSpec{CronTasks: []postgresV1.KubegresCronTask{task}}}
 	enforcer := CreateCronTasksCountSpecEnforcer(ctx.KubegresContext{Ctx: context.Background(), Kubegres: postgres})
 	writes := 0
-	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Update: func(cx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Patch: func(cx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
 		writes++
-		return c.Update(cx, o, opts...)
+		return c.Patch(cx, o, p, opts...)
 	}}).Build()
 	enforcer.kubegresContext.Client = c
 	if err := enforcer.EnforceSpec(); err != nil {
@@ -527,9 +527,9 @@ func TestCronTaskMountOwnership(t *testing.T) {
 				wanted.Script = &changed
 			}
 			writes := 0
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{Update: func(x context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(seed).WithInterceptorFuncs(interceptor.Funcs{Patch: func(x context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
 				writes++
-				return c.Update(x, o, opts...)
+				return c.Patch(x, o, p, opts...)
 			}}).Build()
 			enforcer.kubegresContext.Client = c
 			for pass := 1; pass <= 2; pass++ {

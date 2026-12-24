@@ -2,6 +2,7 @@ package resources_count_spec
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -82,113 +83,192 @@ func (r *CronTasksCountSpecEnforcer) reconcileTask(task postgresV1.KubegresCronT
 	if !r.isManagedCronTask(current) {
 		return fmt.Errorf("CronJob %q already exists but is not managed by this Kubegres cron task", current.Name)
 	}
-	storageChanged, err := reconcileTaskStorage(&current.Spec.JobTemplate.Spec.Template.Spec, &desired.Spec.JobTemplate.Spec.Template.Spec, task.Script)
+	before := current.DeepCopy()
+	if err := reconcileTaskOwnership(current, desired); err != nil {
+		return fmt.Errorf("CronJob %q: %w", current.Name, err)
+	}
+	err := reconcileTaskStorage(&current.Spec.JobTemplate.Spec.Template.Spec, &desired.Spec.JobTemplate.Spec.Template.Spec, task.Script)
 	if err != nil {
 		return fmt.Errorf("CronJob %q: %w", current.Name, err)
 	}
-	if !reconcileOwnedCronTaskFields(current, desired) && !storageChanged {
+	reconcileOwnedCronTaskFields(current, desired)
+	if equality.Semantic.DeepEqual(before, current) {
 		return nil
 	}
-	return r.kubegresContext.Client.Update(r.kubegresContext.Ctx, current)
+	patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+	return r.kubegresContext.Client.Patch(r.kubegresContext.Ctx, current, patch)
 }
 
 // reconcileOwnedCronTaskFields copies only fields whose ownership is explicit
 // in the cron-task configuration. The live object is the update payload, so
 // defaults and unrelated controller/user changes survive optimistic updates.
-func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) bool {
-	changed := false
-	set := func(dst *string, src string) {
-		if *dst != src {
-			*dst = src
-			changed = true
+func reconcileOwnedCronTaskFields(current, desired *batch.CronJob) {
+
+	current.Spec.Schedule = desired.Spec.Schedule
+	if desired.Spec.ConcurrencyPolicy != "" || current.Spec.ConcurrencyPolicy != "" {
+		current.Spec.ConcurrencyPolicy = desired.Spec.ConcurrencyPolicy
+		if current.Spec.ConcurrencyPolicy == "" {
+			current.Spec.ConcurrencyPolicy = batch.AllowConcurrent
 		}
 	}
-	set(&current.Spec.Schedule, desired.Spec.Schedule)
-	if desired.Spec.ConcurrencyPolicy != "" {
-		setPolicy := batch.ConcurrencyPolicy(desired.Spec.ConcurrencyPolicy)
-		if current.Spec.ConcurrencyPolicy != setPolicy {
-			current.Spec.ConcurrencyPolicy = setPolicy
-			changed = true
+	// Keep server defaults when an override is absent; clear non-defaults.
+	history := func(live, want *int32, def int32) *int32 {
+		if want == nil && live != nil && *live == def {
+			return live
 		}
-	} else if current.Spec.ConcurrencyPolicy != "" && current.Spec.ConcurrencyPolicy != batch.AllowConcurrent {
-		current.Spec.ConcurrencyPolicy = batch.AllowConcurrent
-		changed = true
+		return want
 	}
-	if desired.Spec.SuccessfulJobsHistoryLimit != nil {
-		if current.Spec.SuccessfulJobsHistoryLimit == nil || *current.Spec.SuccessfulJobsHistoryLimit != *desired.Spec.SuccessfulJobsHistoryLimit {
-			current.Spec.SuccessfulJobsHistoryLimit = desired.Spec.SuccessfulJobsHistoryLimit
-			changed = true
-		}
-	} else if current.Spec.SuccessfulJobsHistoryLimit != nil && *current.Spec.SuccessfulJobsHistoryLimit != 3 {
-		current.Spec.SuccessfulJobsHistoryLimit = nil
-		changed = true
-	}
-	if desired.Spec.FailedJobsHistoryLimit != nil {
-		if current.Spec.FailedJobsHistoryLimit == nil || *current.Spec.FailedJobsHistoryLimit != *desired.Spec.FailedJobsHistoryLimit {
-			current.Spec.FailedJobsHistoryLimit = desired.Spec.FailedJobsHistoryLimit
-			changed = true
-		}
-	} else if current.Spec.FailedJobsHistoryLimit != nil && *current.Spec.FailedJobsHistoryLimit != 1 {
-		current.Spec.FailedJobsHistoryLimit = nil
-		changed = true
-	}
-	if desired.Spec.TimeZone != nil {
-		if current.Spec.TimeZone == nil || *current.Spec.TimeZone != *desired.Spec.TimeZone {
-			current.Spec.TimeZone = desired.Spec.TimeZone
-			changed = true
-		}
-	} else if current.Spec.TimeZone != nil {
-		current.Spec.TimeZone = nil
-		changed = true
-	}
-	var desiredContainer *core.Container
-	for i := range desired.Spec.JobTemplate.Spec.Template.Spec.Containers {
-		if desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i].Name == cronTaskContainerName {
-			desiredContainer = &desired.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
-			break
-		}
-	}
+	current.Spec.SuccessfulJobsHistoryLimit = history(current.Spec.SuccessfulJobsHistoryLimit, desired.Spec.SuccessfulJobsHistoryLimit, 3)
+	current.Spec.FailedJobsHistoryLimit = history(current.Spec.FailedJobsHistoryLimit, desired.Spec.FailedJobsHistoryLimit, 1)
+	current.Spec.TimeZone = desired.Spec.TimeZone
+	want := desired.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
 	for i := range current.Spec.JobTemplate.Spec.Template.Spec.Containers {
-		container := &current.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
-		if container.Name != cronTaskContainerName || desiredContainer == nil {
+		c := &current.Spec.JobTemplate.Spec.Template.Spec.Containers[i]
+		if c.Name == cronTaskContainerName {
+			c.Image = want.Image
+			c.Command = want.Command
+			c.Args = want.Args
+		}
+	}
+}
+
+const taskOwnershipKey = "kubegres.reactive-tech.io/cron-task-keys-v1"
+
+// Record the previous desired keys, not the entire live lists: admission may
+// inject additional entries. A legacy job adopts only currently declared keys.
+type taskOwnership struct {
+	Env     map[string]bool   `json:"env,omitempty"`
+	Mounts  map[string]string `json:"mounts,omitempty"` // mount path -> volume name
+	Volumes map[string]bool   `json:"volumes,omitempty"`
+}
+
+func taskKeys(pod *core.PodSpec) taskOwnership {
+	keys := taskOwnership{Env: map[string]bool{}, Mounts: map[string]string{}, Volumes: map[string]bool{}}
+	for _, e := range pod.Containers[0].Env {
+		keys.Env[e.Name] = true
+	}
+	for _, m := range pod.Containers[0].VolumeMounts {
+		keys.Mounts[m.MountPath] = m.Name
+	}
+	for _, v := range pod.Volumes {
+		keys.Volumes[v.Name] = true
+	}
+	return keys
+}
+
+func reconcileTaskOwnership(current, desired *batch.CronJob) error {
+	var prev taskOwnership
+	if raw, ok := current.Annotations[taskOwnershipKey]; ok {
+		if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+			return fmt.Errorf("invalid cron task ownership metadata: %w", err)
+		}
+	}
+	pod := &current.Spec.JobTemplate.Spec.Template.Spec
+	want := &desired.Spec.JobTemplate.Spec.Template.Spec
+	next := taskKeys(want)
+	for i := range pod.Containers {
+		c := &pod.Containers[i]
+		if c.Name != cronTaskContainerName {
 			continue
 		}
-		if container.Image != desiredContainer.Image {
-			container.Image = desiredContainer.Image
-			changed = true
+		// Preserve foreign entries in place. Replace managed slots in declaration
+		// order because Kubernetes expands references to earlier variables.
+		pending := want.Containers[0].Env
+		env := make([]core.EnvVar, 0, len(c.Env))
+		for _, e := range c.Env {
+			if !next.Env[e.Name] && !prev.Env[e.Name] {
+				env = append(env, e)
+				continue
+			}
+			if len(pending) > 0 {
+				env = append(env, pending[0])
+				pending = pending[1:]
+			}
 		}
-		if !slices.Equal(container.Command, desiredContainer.Command) {
-			container.Command = append([]string(nil), desiredContainer.Command...)
-			changed = true
+		c.Env = append(env, pending...)
+		for i := range c.Env {
+			e := &c.Env[i]
+			if next.Env[e.Name] && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.APIVersion == "" {
+				*e = *e.DeepCopy()
+				e.ValueFrom.FieldRef.APIVersion = "v1"
+			}
 		}
-		if !slices.Equal(container.Args, desiredContainer.Args) {
-			container.Args = append([]string(nil), desiredContainer.Args...)
-			changed = true
+		// Move an exclusive script before source validation, so a simultaneous
+		// ConfigMap rotation still has proof of ownership at the new path.
+		for _, m := range want.Containers[0].VolumeMounts {
+			if prev.Mounts[m.MountPath] != m.Name {
+				for _, live := range c.VolumeMounts {
+					if live.MountPath == m.MountPath && !equality.Semantic.DeepEqual(live, m) {
+						return fmt.Errorf("task mount path %q is occupied", m.MountPath)
+					}
+				}
+			}
+			if m.Name != cronTaskScriptVolume || next.Mounts[m.MountPath] == prev.Mounts[m.MountPath] {
+				continue
+			}
+			for j := range c.VolumeMounts {
+				old := &c.VolumeMounts[j]
+				if old.Name != m.Name || prev.Mounts[old.MountPath] != m.Name || !exclusiveScriptMount(pod, c, old.MountPath) {
+					continue
+				}
+				if slices.ContainsFunc(c.VolumeMounts, func(other core.VolumeMount) bool { return other.MountPath == m.MountPath }) {
+					return fmt.Errorf("script mount path %q is occupied", m.MountPath)
+				}
+				old.MountPath = m.MountPath
+			}
+		}
+		c.VolumeMounts = slices.DeleteFunc(c.VolumeMounts, func(m core.VolumeMount) bool {
+			return prev.Mounts[m.MountPath] == m.Name && next.Mounts[m.MountPath] != m.Name
+		})
+	}
+	used := map[string]bool{}
+	record := func(mounts []core.VolumeMount, devices []core.VolumeDevice) {
+		for _, m := range mounts {
+			used[m.Name] = true
+		}
+		for _, d := range devices {
+			used[d.Name] = true
 		}
 	}
-	return changed
+	for _, list := range [][]core.Container{pod.Containers, pod.InitContainers} {
+		for _, c := range list {
+			record(c.VolumeMounts, c.VolumeDevices)
+		}
+	}
+	for _, c := range pod.EphemeralContainers {
+		record(c.VolumeMounts, c.VolumeDevices)
+	}
+	pod.Volumes = slices.DeleteFunc(pod.Volumes, func(v core.Volume) bool { return prev.Volumes[v.Name] && !next.Volumes[v.Name] && !used[v.Name] })
+	if raw, ok := desired.Annotations[taskOwnershipKey]; ok {
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		current.Annotations[taskOwnershipKey] = raw
+	} else {
+		delete(current.Annotations, taskOwnershipKey)
+	}
+	return nil
 }
 
 // Mount paths are unique per container, but a volume can serve multiple paths.
 // Validate sources before attaching anything. On conflict the caller discards
 // the local object, including any earlier changes in this reconcile.
-func reconcileTaskStorage(pod, desired *core.PodSpec, script *postgresV1.KubegresCronTaskScript) (bool, error) {
+func reconcileTaskStorage(pod, desired *core.PodSpec, script *postgresV1.KubegresCronTaskScript) error {
 	idx := slices.IndexFunc(pod.Containers, func(c core.Container) bool { return c.Name == cronTaskContainerName })
 	if idx < 0 {
-		return false, fmt.Errorf("missing task container %q", cronTaskContainerName)
+		return fmt.Errorf("missing task container %q", cronTaskContainerName)
 	}
 	task := &pod.Containers[idx]
-	changed := false
+
 	configured := map[string]bool{}
 	for _, want := range desired.Volumes {
 		if configured[want.Name] {
-			return false, fmt.Errorf("duplicate task volume %q", want.Name)
+			return fmt.Errorf("duplicate task volume %q", want.Name)
 		}
 		configured[want.Name] = true
 		i := slices.IndexFunc(pod.Volumes, func(v core.Volume) bool { return v.Name == want.Name })
 		if i < 0 {
 			pod.Volumes = append(pod.Volumes, *want.DeepCopy())
-			changed = true
 			continue
 		}
 		live := &pod.Volumes[i]
@@ -198,40 +278,41 @@ func reconcileTaskStorage(pod, desired *core.PodSpec, script *postgresV1.Kubegre
 		// Only a generated script mount at its configured path can authorize
 		// rotating the ConfigMap. The reserved name alone is not ownership.
 		if script == nil || want.Name != cronTaskScriptVolume || live.ConfigMap == nil || !exclusiveScriptMount(pod, task, script.MountPath) {
-			return false, fmt.Errorf("incompatible or shared task volume %q", want.Name)
+			return fmt.Errorf("incompatible or shared task volume %q", want.Name)
 		}
 		rotated := live.DeepCopy()
 		rotated.ConfigMap.Name = script.ConfigMapName
 		if !sameTaskVolumeSource(rotated.VolumeSource, want.VolumeSource) {
-			return false, fmt.Errorf("incompatible script source %q", want.Name)
+			return fmt.Errorf("incompatible script source %q", want.Name)
 		}
 		live.ConfigMap.Name = script.ConfigMapName
-		changed = true
 	}
 	// newCronJob builds exactly one desired container.
 	for _, want := range desired.Containers[0].VolumeMounts {
 		if !configured[want.Name] {
-			return false, fmt.Errorf("task mount %q has no configured volume", want.MountPath)
+			return fmt.Errorf("task mount %q has no configured volume", want.MountPath)
 		}
 		i := slices.IndexFunc(task.VolumeMounts, func(m core.VolumeMount) bool { return m.MountPath == want.MountPath })
 		if i < 0 {
 			task.VolumeMounts = append(task.VolumeMounts, *want.DeepCopy())
-			changed = true
 			continue
 		}
 		live := &task.VolumeMounts[i]
 		if live.Name != want.Name {
-			return false, fmt.Errorf("task mount path %q is occupied", want.MountPath)
+			return fmt.Errorf("task mount path %q is occupied", want.MountPath)
 		}
-		if script != nil && want.Name == cronTaskScriptVolume && want.MountPath == script.MountPath && live.SubPath != want.SubPath {
+		if script == nil || want.Name != cronTaskScriptVolume {
+			*live = *want.DeepCopy()
+			continue
+		}
+		if want.MountPath == script.MountPath && live.SubPath != want.SubPath {
 			if live.SubPath == "" || live.SubPathExpr != "" {
-				return false, fmt.Errorf("script mount path %q is occupied", want.MountPath)
+				return fmt.Errorf("script mount path %q is occupied", want.MountPath)
 			}
 			live.SubPath = want.SubPath
-			changed = true
 		}
 	}
-	return changed, nil
+	return nil
 }
 
 func exclusiveScriptMount(pod *core.PodSpec, task *core.Container, path string) bool {
@@ -358,6 +439,13 @@ func (r *CronTasksCountSpecEnforcer) newCronJob(task postgresV1.KubegresCronTask
 	cronJob.Spec.SuccessfulJobsHistoryLimit = task.SuccessfulJobsHistoryLimit
 	cronJob.Spec.FailedJobsHistoryLimit = task.FailedJobsHistoryLimit
 	cronJob.Spec.TimeZone = task.TimeZone
+	delete(cronJob.Annotations, taskOwnershipKey)
+	delete(cronJob.Spec.JobTemplate.Spec.Template.Annotations, taskOwnershipKey)
+	if owned := taskKeys(&podSpec); len(owned.Env)+len(owned.Mounts)+len(owned.Volumes) > 0 {
+		// Only string keys are serialized, never environment values or Secret contents.
+		encoded, _ := json.Marshal(owned)
+		cronJob.Annotations[taskOwnershipKey] = string(encoded)
+	}
 	return cronJob
 }
 
