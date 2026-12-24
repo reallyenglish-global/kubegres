@@ -24,11 +24,12 @@ existing Kubegres manifests that do not set `spec.cronTasks` are unaffected.
    Deployment:
 
    ```
-   kubectl apply -f https://raw.githubusercontent.com/reallyenglish-global/kubegres/main/kubegres.yaml
+   kubectl apply --server-side -f https://github.com/reallyenglish-global/kubegres/releases/download/v1.23/install.yaml
    ```
 
-   or a specific release's `install.yaml` asset from the
-   [Releases page](https://github.com/reallyenglish-global/kubegres/releases).
+   Use the `install.yaml` asset for your version from the
+   [Releases page](https://github.com/reallyenglish-global/kubegres/releases), not the raw manifest at the tag.
+   Server-side apply avoids the client-side apply annotation size limit.
 3. The operator image changes from `reactivetechio/kubegres` to `ghcr.io/reallyenglish-global/kubegres`.
    `kubectl apply` replaces the Deployment's image; watch the rollout with
    `kubectl -n <namespace> rollout status deployment/kubegres-controller-manager` (namespace and Deployment

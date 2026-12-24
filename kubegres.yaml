@@ -8479,7 +8479,7 @@ spec:
         - --health-probe-bind-address=:8081
         command:
         - /manager
-        image: ghcr.io/reallyenglish-global/kubegres:v1.22
+        image: ghcr.io/reallyenglish-global/kubegres:v1.23
         livenessProbe:
           httpGet:
             path: /healthz
