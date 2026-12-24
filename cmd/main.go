@@ -22,6 +22,7 @@ import (
 	"os"
 	"reactive-tech.io/kubegres/internal/controller"
 	ctx2 "reactive-tech.io/kubegres/internal/controller/ctx"
+	"reactive-tech.io/kubegres/internal/controller/maintenance"
 	"reactive-tech.io/kubegres/internal/controller/majorupgrade"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -66,7 +67,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var enableMajorUpgrade bool
-	var majorUpgradeNamespace string
+	var majorUpgradeNamespace, maintenanceNamespace string
 	var maxConcurrentReconciles int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metrics endpoint binds to. "+
@@ -85,6 +86,7 @@ func main() {
 		"Enable the MajorUpgrade preflight-only controller (requires an explicitly trusted namespace)")
 	flag.StringVar(&majorUpgradeNamespace, "major-upgrade-namespace", "",
 		"The single trusted namespace in which MajorUpgrade preflight may run")
+	flag.StringVar(&maintenanceNamespace, "maintenance-namespace", "", "Enable maintenance observation and reconciliation holds in one trusted namespace")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -102,6 +104,17 @@ func main() {
 		cacheOptions.ByObject = map[client.Object]cache.ByObject{
 			&kubegresv1.MajorUpgrade{}: {Namespaces: map[string]cache.Config{majorUpgradeNamespace: {}}},
 		}
+	}
+
+	if maintenanceNamespace != "" {
+		if !enableLeaderElection || len(validation.IsDNS1123Label(maintenanceNamespace)) != 0 || (enableMajorUpgrade && maintenanceNamespace == majorUpgradeNamespace) {
+			setupLog.Error(nil, "Maintenance requires leader election and a valid namespace separate from MajorUpgrade")
+			os.Exit(1)
+		}
+		if cacheOptions.ByObject == nil {
+			cacheOptions.ByObject = map[client.Object]cache.ByObject{}
+		}
+		cacheOptions.ByObject[&kubegresv1.MaintenanceOperation{}] = cache.ByObject{Namespaces: map[string]cache.Config{maintenanceNamespace: {}}}
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -170,7 +183,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	var observer *maintenance.Observer
+	if maintenanceNamespace != "" {
+		observer = &maintenance.Observer{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Namespace: maintenanceNamespace, Recorder: mgr.GetEventRecorderFor("maintenance-observer")}
+		if err = ctrl.NewControllerManagedBy(mgr).For(&kubegresv1.MaintenanceOperation{}).Complete(observer); err != nil {
+			setupLog.Error(err, "unable to create maintenance observer")
+			os.Exit(1)
+		}
+	}
 	if err = (&controller.KubegresReconciler{
+		Maintenance:             observer,
 		Client:                  mgr.GetClient(),
 		Logger:                  ctrl.Log.WithName("controller").WithName(ctx2.KindKubegres),
 		Scheme:                  mgr.GetScheme(),

@@ -35,6 +35,7 @@ import (
 	kubegresv1 "reactive-tech.io/kubegres/api/v1"
 	ctx2 "reactive-tech.io/kubegres/internal/controller/ctx"
 	"reactive-tech.io/kubegres/internal/controller/ctx/resources"
+	"reactive-tech.io/kubegres/internal/controller/maintenance"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,9 +46,10 @@ import (
 // KubegresReconciler reconciles a Kubegres object
 type KubegresReconciler struct {
 	client.Client
-	Logger   logr.Logger
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	Maintenance *maintenance.Observer
+	Logger      logr.Logger
+	Scheme      *runtime.Scheme
+	Recorder    record.EventRecorder
 	// MaxConcurrentReconciles bounds how many Kubegres objects reconcile in
 	// parallel. Each Kubegres is independent, so values above 1 remove
 	// head-of-line blocking between clusters. Zero means the default of 1.
@@ -88,6 +90,17 @@ func (r *KubegresReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	} else if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// Guard before defaulting, blocking-operation recovery, scale and failover.
+	if r.Maintenance != nil {
+		held, err := r.Maintenance.Held(ctx, kubegres)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if held {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 	}
 
 	resourcesContext, err := resources.CreateResourcesContext(kubegres, ctx, r.Logger, r.Client, r.Recorder)
