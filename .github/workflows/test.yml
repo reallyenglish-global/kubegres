@@ -18,6 +18,13 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: make test-fast
+      - name: Verify CronJob reconciliation against a disposable API server
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/envtest-XXXXXXXX")
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v1.37.0/envtest-v1.37.0-linux-amd64.tar.gz -o "$dir/assets.tgz"
+          echo "f03faedfc68d2a78cee5cb02618bb44e7f67044f4c5fc957f72d3307fda61a9c  $dir/assets.tgz" | sha256sum -c -
+          tar -xzf "$dir/assets.tgz" -C "$dir"
+          KUBEBUILDER_ASSETS="$dir/controller-tools/envtest" go test ./internal/controller/spec/enforcer/resources_count_spec -run '^TestCronTaskOwnershipAPIServer$' -count=1 -v
       - name: Verify generated files are committed
         run: make verify-generated
 
@@ -121,25 +128,22 @@ jobs:
         run: make test
         timeout-minutes: 60
 
-      - name: Summarise spec durations
+      - name: Prepare counts-only test summary
+        id: public
         if: always()
         run: |
-          if test -f artifacts/reports/report.json; then
-            python3 hack/report_tests.py artifacts/reports/report.json > artifacts/reports/summary.md
-            cat artifacts/reports/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          report=$(mktemp "$RUNNER_TEMP/kubegres-XXXXXXXX.md")
+          python3 hack/report_tests.py artifacts/reports/report.json --public > "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          echo "report=$report" >> "$GITHUB_OUTPUT"
 
-      - name: Collect Kubernetes diagnostics
-        if: always()
-        run: python3 hack/collect_test_diagnostics.py artifacts/kubernetes "$RUNNER_TEMP/kubegres-kubeconfig" --extended
-
-      - name: Upload test reports and Kubernetes diagnostics
-        if: always()
+      - name: Upload only the sanitized summary
+        if: always() && steps.public.outcome == 'success' && steps.public.outputs.report != ''
         uses: actions/upload-artifact@v4
         with:
-          name: kubegres-kubernetes-diagnostics-${{ matrix.group }}
-          path: artifacts
-          if-no-files-found: ignore
+          name: kubegres-summary-${{ matrix.group }}
+          path: ${{ steps.public.outputs.report }}
+          if-no-files-found: error
 
       - name: Delete Kind cluster (cleanup)
         if: always()

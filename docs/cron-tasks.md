@@ -45,6 +45,19 @@ spec:
       timeZone: America/New_York
 ```
 
+## Reconciliation and upgrades
+
+The controller records managed environment names, mount paths and volume names
+in the reserved `kubegres.reactive-tech.io/cron-task-keys-v1` CronJob annotation.
+It does not record environment values. When a task changes, the controller
+removes previously declared entries and keeps volumes still used elsewhere.
+Existing Jobs are not rewritten; the new template applies to future Jobs.
+
+On upgrade, reconcile existing tasks **before removing entries**. The first pass
+adopts the current declarations and may write the annotation once. Entries
+already absent from the declaration cannot be distinguished from injected
+entries and need manual review. Do not edit or copy the reserved annotation.
+
 ## Environment and storage
 
 - Kubegres-level `spec.env` is inherited by each task. A task-local `env` entry
