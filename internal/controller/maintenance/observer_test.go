@@ -81,6 +81,29 @@ func TestObserveMaintenance(t *testing.T) {
 	must(c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "replica"}, &pod))
 	pod.Status.Conditions = append(pod.Status.Conditions, core.PodCondition{Type: core.DisruptionTarget, Status: core.ConditionTrue, Reason: ReasonEvictionByEvictionAPI})
 	must(c.Status().Update(ctx, &pod))
+	// A second unavailable Pod must not hide the eviction in either list order.
+	for _, first := range []string{"primary", "replica"} {
+		reader := interceptor.NewClient(c, interceptor.Funcs{List: func(ctx context.Context, base client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := base.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if pods, ok := list.(*core.PodList); ok {
+				for i := range pods.Items {
+					if pods.Items[i].Name == "primary" {
+						pods.Items[i].Status.Conditions = nil
+					}
+				}
+				if pods.Items[0].Name != first {
+					pods.Items[0], pods.Items[1] = pods.Items[1], pods.Items[0]
+				}
+			}
+			return nil
+		}})
+		phase, reason, class, err := (&Observer{Reader: reader}).evaluate(ctx, op.DeepCopy(), time.Now())
+		if err != nil || phase != v1.MaintenancePhaseManualIntervention || class != PlannedVoluntaryUnknown {
+			t.Errorf("%s first: %s %s %s %v", first, phase, reason, class, err)
+		}
+	}
 	// Race a metadata update with the pause. The eviction is gone by the
 	// next read; retrying from scratch would silently lose the stop.
 	original := c

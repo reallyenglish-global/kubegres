@@ -223,6 +223,9 @@ func (r *Observer) observePods(ctx context.Context, db *v1.Kubegres, op *v1.Main
 	}
 	roles := map[string]string{}
 	targetFound := false
+	// Collect evidence across the owned Pods before choosing a stop reason.
+	// A readiness loss elsewhere must not mask a witnessed eviction.
+	var unavailable, disrupted, evicted bool
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		ref := meta.GetControllerOf(pod)
@@ -264,17 +267,22 @@ func (r *Observer) observePods(ctx context.Context, db *v1.Kubegres, op *v1.Main
 				podReady = c.Status == core.ConditionTrue
 			}
 			if c.Type == core.DisruptionTarget && c.Status == core.ConditionTrue {
-				// Observation never grants a drain permit, including on the target.
-				class := Unknown
-				if c.Reason == ReasonEvictionByEvictionAPI {
-					class = ClassifyPodLoss(Input{Now: now, DisruptionReason: c.Reason}).Class
-				}
-				return "UnexpectedDisruption", class, nil
+				disrupted = true
+				evicted = evicted || c.Reason == ReasonEvictionByEvictionAPI
 			}
 		}
-		if !podReady || !pod.DeletionTimestamp.IsZero() {
-			return "PodUnavailable", Unknown, nil
+		unavailable = unavailable || !podReady || !pod.DeletionTimestamp.IsZero()
+	}
+	if disrupted {
+		// Observation never grants a drain permit, including on the target.
+		class := Unknown
+		if evicted {
+			class = ClassifyPodLoss(Input{Now: now, DisruptionReason: ReasonEvictionByEvictionAPI}).Class
 		}
+		return "UnexpectedDisruption", class, nil
+	}
+	if unavailable {
+		return "PodUnavailable", Unknown, nil
 	}
 	if !targetFound || op.Status.DesiredReplicas != 2 || len(roles) != 2 || roles["primary"] == roles["replica"] {
 		return "TopologyUnverified", Unknown, nil
