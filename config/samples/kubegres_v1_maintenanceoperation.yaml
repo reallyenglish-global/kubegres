@@ -1,6 +1,6 @@
 # A planned node operation approved for a single Kubegres cluster.
-# The controller-side workflow for this kind is not wired yet; creating
-# one today records intent only and has no runtime effect.
+# Intent only. See docs/maintenance-observation.md for opt-in approval,
+# reconciliation holds and expiry. This is never permission to drain.
 apiVersion: kubegres.reactive-tech.io/v1
 kind: MaintenanceOperation
 metadata:
