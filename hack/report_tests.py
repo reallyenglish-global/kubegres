@@ -35,7 +35,22 @@ def summary(items):
     return '\n'.join(['## Spec durations (slowest first)', '', *[f'- {seconds:.1f}s — {state} — {name}' for seconds, state, name in sorted(rows, reverse=True)]]) + '\n'
 
 
+def public_summary(path):
+    # Never interpolate report strings, even when parsing failed test output.
+    try:
+        counts = collections.Counter(s['State'] for s in specs(path))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return 'Report unavailable'
+    passed, failed = counts['passed'], counts['failed']
+    skipped = counts['skipped'] + counts['pending']
+    other = sum(counts.values()) - passed - failed - skipped
+    return f'Passed: {passed}; failed: {failed}; skipped: {skipped}; other: {other}'
+
+
 if __name__ == '__main__':
+    if sys.argv[2:] == ['--public']:
+        print(public_summary(sys.argv[1]))
+        sys.exit(0)
     items = specs(sys.argv[1])
     if len(sys.argv) > 2:
         print(f'Validated {validate(items, json.loads(Path(sys.argv[2]).read_text()))} specs, exactly one shard each')

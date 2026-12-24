@@ -121,25 +121,22 @@ jobs:
         run: make test
         timeout-minutes: 60
 
-      - name: Summarise spec durations
+      - name: Prepare counts-only test summary
+        id: public
         if: always()
         run: |
-          if test -f artifacts/reports/report.json; then
-            python3 hack/report_tests.py artifacts/reports/report.json > artifacts/reports/summary.md
-            cat artifacts/reports/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          report=$(mktemp "$RUNNER_TEMP/kubegres-XXXXXXXX.md")
+          python3 hack/report_tests.py artifacts/reports/report.json --public > "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          echo "report=$report" >> "$GITHUB_OUTPUT"
 
-      - name: Collect Kubernetes diagnostics
-        if: always()
-        run: python3 hack/collect_test_diagnostics.py artifacts/kubernetes "$RUNNER_TEMP/kubegres-kubeconfig" --extended
-
-      - name: Upload test reports and Kubernetes diagnostics
-        if: always()
+      - name: Upload only the sanitized summary
+        if: always() && steps.public.outcome == 'success' && steps.public.outputs.report != ''
         uses: actions/upload-artifact@v4
         with:
-          name: kubegres-kubernetes-diagnostics-${{ matrix.group }}
-          path: artifacts
-          if-no-files-found: ignore
+          name: kubegres-summary-${{ matrix.group }}
+          path: ${{ steps.public.outputs.report }}
+          if-no-files-found: error
 
       - name: Delete Kind cluster (cleanup)
         if: always()

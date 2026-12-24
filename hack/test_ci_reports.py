@@ -31,6 +31,24 @@ class ReportsTest(unittest.TestCase):
         self.assertLess(text.index('slow'), text.index('fast'))
         self.assertNotIn('skip', text)
 
+    def test_public_summary_excludes_all_free_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / 'report.json'
+            spec = dict(LeafNodeType='It', State='failed', RunTime=1000000000,
+                        LeafNodeText='PRIVATE', ContainerHierarchyTexts=['PRIVATE'],
+                        Failure={'Message': 'PRIVATE'}, CapturedStdOutErr='PRIVATE')
+            report.write_text(json.dumps([{'SpecReports': [spec, dict(spec, State='passed'),
+                                                       dict(spec, State='PRIVATE')]}]))
+            for expected in ['Passed: 1; failed: 1; skipped: 0; other: 1', 'Report unavailable',
+                             'Report unavailable']:
+                result = subprocess.run(['python3', ROOT / 'hack/report_tests.py', report, '--public'],
+                                        capture_output=True, text=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected + '\n', ''))
+                if expected.startswith('Passed'):
+                    report.write_text('PRIVATE')
+                else:
+                    report.unlink(missing_ok=True)
+
     def test_diagnostics_timeout_does_not_mask_failure(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(diagnostics.subprocess, 'run', side_effect=subprocess.TimeoutExpired('kubectl', 12)) as run:
             config = Path(directory) / 'private-config'
