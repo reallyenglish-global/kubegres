@@ -66,13 +66,12 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 		if !hasSpecChanged {
 			return r.reconcileBackupSourceHost()
 		}
-
-		if err := r.deleteCronJob(); err != nil {
-			return err
-		}
 	}
 
 	if !r.isBackUpConfigured() {
+		if r.isCronJobDeployed() {
+			return r.deleteCronJob()
+		}
 		return nil
 	}
 
@@ -87,6 +86,12 @@ func (r *BackUpCronJobCountSpecEnforcer) EnforceSpec() error {
 		return err
 	}
 
+	// Keep the current CronJob if the requested replacement cannot be rendered.
+	if r.isCronJobDeployed() {
+		if err := r.deleteCronJob(); err != nil {
+			return err
+		}
+	}
 	return r.deployCronJob(cronJob)
 }
 
