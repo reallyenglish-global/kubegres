@@ -24,7 +24,7 @@ jobs:
           curl -fsSL --retry 3 https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v1.37.0/envtest-v1.37.0-linux-amd64.tar.gz -o "$dir/assets.tgz"
           echo "f03faedfc68d2a78cee5cb02618bb44e7f67044f4c5fc957f72d3307fda61a9c  $dir/assets.tgz" | sha256sum -c -
           tar -xzf "$dir/assets.tgz" -C "$dir"
-          KUBEBUILDER_ASSETS="$dir/controller-tools/envtest" go test ./internal/controller/spec/enforcer/resources_count_spec -run '^TestCronTaskOwnershipAPIServer$' -count=1 -v
+          KUBEBUILDER_ASSETS="$dir/controller-tools/envtest" go test ./internal/controller/spec/enforcer/resources_count_spec -run '^Test(CronTaskOwnership|BackupStorage)APIServer$' -count=1 -v
       - name: Verify generated files are committed
         run: make verify-generated
 

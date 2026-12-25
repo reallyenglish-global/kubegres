@@ -169,6 +169,9 @@ func (r *ResourcesCreatorFromTemplate) CreateBackUpCronJob(configMapNameForBackU
 		if err != nil {
 			return batch.CronJob{}, fmt.Errorf("invalid spec.backup.size %q: %w", backupSpec.Size, err)
 		}
+		if storageSize.Sign() <= 0 {
+			return batch.CronJob{}, fmt.Errorf("invalid spec.backup.size %q: must be greater than zero", backupSpec.Size)
+		}
 		backUpCronJobSpec.Volumes[0].PersistentVolumeClaim = nil
 		backUpCronJobSpec.Volumes[0].Ephemeral = &core.EphemeralVolumeSource{
 			VolumeClaimTemplate: &core.PersistentVolumeClaimTemplate{
